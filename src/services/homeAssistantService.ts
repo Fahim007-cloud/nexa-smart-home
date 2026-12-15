@@ -1,3 +1,6 @@
+import { getBackendUrls } from './apiConfig';
+import { authFetch, getAuthToken } from './authService';
+
 export interface LightState {
   id: string;
   name: string;
@@ -360,37 +363,10 @@ type TimerListener = (data: {
 
 type ConnectionListener = (connected: boolean) => void;
 
-// Backend runs on port 3001 on the same host that serves this page.
-// Using the page hostname keeps localhost working and also makes the app work
-// when it is opened from another device through a LAN or Tailscale address.
-// VITE_API_URL and VITE_WS_URL can override these defaults when needed.
-const BACKEND_PORT = '3001';
-
-function getDefaultBackendUrls(): { baseUrl: string; wsUrl: string } {
-  const envBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
-  const envWs = (import.meta.env.VITE_WS_URL || '').trim();
-
-  if (typeof window === 'undefined' || !window.location.hostname) {
-    return {
-      baseUrl: envBase || `http://localhost:${BACKEND_PORT}`,
-      wsUrl: envWs || `ws://localhost:${BACKEND_PORT}/ws`,
-    };
-  }
-
-  const { protocol, hostname } = window.location;
-  const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname;
-  const httpProtocol = protocol === 'https:' ? 'https:' : 'http:';
-  const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
-
-  return {
-    baseUrl: envBase || `${httpProtocol}//${host}:${BACKEND_PORT}`,
-    wsUrl: envWs || `${wsProtocol}//${host}:${BACKEND_PORT}/ws`,
-  };
-}
-
 export class HaApiClient {
   private baseUrl: string;
   private wsUrl: string;
+
   private ws: WebSocket | null = null;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
@@ -413,7 +389,7 @@ export class HaApiClient {
   private roomsCache: Room[] = [];
 
   constructor(baseUrl?: string, wsUrl?: string) {
-    const defaults = getDefaultBackendUrls();
+    const defaults = getBackendUrls();
     this.baseUrl = (baseUrl || defaults.baseUrl).replace(/\/+$/, '');
     this.wsUrl = wsUrl || defaults.wsUrl;
   }
@@ -422,10 +398,15 @@ export class HaApiClient {
   public connectWebSocket() {
     if (this.isConnecting || (this.ws && this.ws.readyState === WebSocket.OPEN)) return;
 
+    // The backend WebSocket needs the same JWT as the REST API.
+    const token = getAuthToken();
+    if (!token) return;
+
     this.isConnecting = true;
 
     try {
-      this.ws = new WebSocket(this.wsUrl);
+      const separator = this.wsUrl.includes('?') ? '&' : '?';
+      this.ws = new WebSocket(`${this.wsUrl}${separator}token=${encodeURIComponent(token)}`);
 
       this.ws.onopen = () => {
         this.isConnecting = false;
@@ -496,6 +477,8 @@ export class HaApiClient {
 
   private scheduleReconnect() {
     if (this.reconnectTimeout) return;
+    // Do not reconnect after logout or an expired session.
+    if (!getAuthToken()) return;
     const delay = Math.min(30_000, 1000 * 2 ** this.reconnectAttempts);
     this.reconnectAttempts += 1;
 
@@ -565,7 +548,7 @@ export class HaApiClient {
   // API methods
   async getStatus(): Promise<{ connected: boolean; lastUpdate: string; error?: string }> {
     try {
-      const response = await fetch(`${this.baseUrl}/health`);
+      const response = await authFetch(`${this.baseUrl}/health`);
       if (!response.ok) throw new Error('Backend unavailable');
       const data = await response.json();
       return { connected: true, lastUpdate: data.timestamp || 'Just now', error: undefined };
@@ -576,7 +559,7 @@ export class HaApiClient {
 
   async getSystemStatus(): Promise<SystemStatus | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/status`);
+      const response = await authFetch(`${this.baseUrl}/api/status`);
       if (!response.ok) throw new Error('Status request failed');
       const data = await response.json();
       if (!data?.backend || !data?.ha) throw new Error('Invalid status response');
@@ -589,7 +572,7 @@ export class HaApiClient {
 
   async reconnectHa(): Promise<SystemStatus['ha'] | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/reconnect`, { method: 'POST' });
+      const response = await authFetch(`${this.baseUrl}/api/ha/reconnect`, { method: 'POST' });
       if (!response.ok) throw new Error('Reconnect request failed');
       const data = await response.json();
       return (data.ha as SystemStatus['ha']) ?? null;
@@ -601,7 +584,7 @@ export class HaApiClient {
 
   async getSummary(): Promise<HaSummary | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/summary`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/summary`);
       if (!response.ok) throw new Error('Failed to fetch summary');
       const data = await response.json();
       return (data.summary as HaSummary) ?? null;
@@ -613,7 +596,7 @@ export class HaApiClient {
 
   async getLights(): Promise<LightState[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/lights`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/lights`);
       if (!response.ok) throw new Error('Failed to fetch lights');
       const data = await response.json();
       this.lightsCache = data.lights || [];
@@ -626,7 +609,7 @@ export class HaApiClient {
 
   async getMotionSensors(): Promise<MotionSensorState[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/motion-sensors`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/motion-sensors`);
       if (!response.ok) throw new Error('Failed to fetch motion sensors');
       const data = await response.json();
       this.sensorsCache = data.sensors || [];
@@ -639,7 +622,7 @@ export class HaApiClient {
 
   async getRooms(): Promise<Room[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/entities`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/entities`);
       if (!response.ok) throw new Error('Failed to fetch rooms');
       const data = await response.json();
       const entities: HaEntity[] = Array.isArray(data) ? data : data.entities || [];
@@ -673,7 +656,7 @@ export class HaApiClient {
   }
 
   async toggleLight(entityId: string): Promise<{ success: boolean; light: LightState }> {
-    const response = await fetch(`${this.baseUrl}/api/ha/lights/${entityId}/toggle`, {
+    const response = await authFetch(`${this.baseUrl}/api/ha/lights/${entityId}/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -695,7 +678,7 @@ export class HaApiClient {
 
   async getActivityEvents(): Promise<ActivityEvent[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/activity`);
+      const response = await authFetch(`${this.baseUrl}/api/activity`);
       if (!response.ok) throw new Error('Failed to fetch activity');
       const data = await response.json();
       return data.events || [];
@@ -706,13 +689,13 @@ export class HaApiClient {
   }
 
   async clearActivityEvents(): Promise<boolean> {
-    const response = await fetch(`${this.baseUrl}/api/activity`, { method: 'DELETE' });
+    const response = await authFetch(`${this.baseUrl}/api/activity`, { method: 'DELETE' });
     return response.ok;
   }
 
   async getHaAutomations(): Promise<HaAutomation[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/automations`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/automations`);
       if (!response.ok) throw new Error('Failed to fetch automations');
       const data = await response.json();
       return data.automations || [];
@@ -725,7 +708,7 @@ export class HaApiClient {
   // Timers
   async getTimers(): Promise<LightTimer[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/timers`);
+      const response = await authFetch(`${this.baseUrl}/api/timers`);
       if (!response.ok) throw new Error('Failed to fetch timers');
       const data = await response.json();
       return data.timers || [];
@@ -736,7 +719,7 @@ export class HaApiClient {
   }
 
   async saveTimer(timer: Partial<LightTimer> & { lightId: string; lightName: string; delayMinutes: number }): Promise<LightTimer> {
-    const response = await fetch(`${this.baseUrl}/api/timers`, {
+    const response = await authFetch(`${this.baseUrl}/api/timers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(timer),
@@ -747,7 +730,7 @@ export class HaApiClient {
   }
 
   async deleteTimer(id: string): Promise<void> {
-    await fetch(`${this.baseUrl}/api/timers/${id}`, { method: 'DELETE' });
+    await authFetch(`${this.baseUrl}/api/timers/${id}`, { method: 'DELETE' });
   }
 
   // Automation rules (custom rules created in this app)
@@ -762,7 +745,7 @@ export class HaApiClient {
     timezone: string;
   }> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/automations`);
+      const response = await authFetch(`${this.baseUrl}/api/automations`);
       if (!response.ok) throw new Error('Failed to fetch automations');
       const data = await response.json();
       return {
@@ -777,7 +760,7 @@ export class HaApiClient {
   }
 
   async saveAutomation(rule: any): Promise<AutomationRule> {
-    const response = await fetch(`${this.baseUrl}/api/automations`, {
+    const response = await authFetch(`${this.baseUrl}/api/automations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule),
@@ -788,12 +771,12 @@ export class HaApiClient {
   }
 
   async deleteAutomation(id: string): Promise<void> {
-    const response = await fetch(`${this.baseUrl}/api/automations/${id}`, { method: 'DELETE' });
+    const response = await authFetch(`${this.baseUrl}/api/automations/${id}`, { method: 'DELETE' });
     if (!response.ok) throw new Error('Failed to delete automation');
   }
 
   async setAutomationEnabled(id: string, enabled: boolean): Promise<AutomationRule> {
-    const response = await fetch(`${this.baseUrl}/api/automations/${id}/enable`, {
+    const response = await authFetch(`${this.baseUrl}/api/automations/${id}/enable`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -804,7 +787,7 @@ export class HaApiClient {
   }
 
   async runAutomation(id: string): Promise<{ result: string }> {
-    const response = await fetch(`${this.baseUrl}/api/automations/${id}/run`, { method: 'POST' });
+    const response = await authFetch(`${this.baseUrl}/api/automations/${id}/run`, { method: 'POST' });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data?.error || 'Failed to run automation');
     return { result: data.result || 'skipped' };
@@ -821,18 +804,18 @@ export class HaApiClient {
     Object.entries(filters).forEach(([key, value]) => {
       if (value !== undefined && value !== '') params.set(key, String(value));
     });
-    const response = await fetch(`${this.baseUrl}/api/automations/history?${params.toString()}`);
+    const response = await authFetch(`${this.baseUrl}/api/automations/history?${params.toString()}`);
     if (!response.ok) throw new Error('Failed to fetch automation history');
     const data = await response.json();
     return data.entries || [];
   }
 
   async clearAutomationHistory(): Promise<void> {
-    await fetch(`${this.baseUrl}/api/automations/history`, { method: 'DELETE' });
+    await authFetch(`${this.baseUrl}/api/automations/history`, { method: 'DELETE' });
   }
 
   async createOverride(entityId: string, entityName: string, minutes = 15): Promise<void> {
-    const response = await fetch(`${this.baseUrl}/api/automations/overrides`, {
+    const response = await authFetch(`${this.baseUrl}/api/automations/overrides`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ entityId, entityName, minutes }),
@@ -844,12 +827,12 @@ export class HaApiClient {
   }
 
   async deleteOverride(id: string): Promise<void> {
-    await fetch(`${this.baseUrl}/api/automations/overrides/${id}`, { method: 'DELETE' });
+    await authFetch(`${this.baseUrl}/api/automations/overrides/${id}`, { method: 'DELETE' });
   }
 
   async getSchedules(): Promise<Schedule[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/schedules`);
+      const response = await authFetch(`${this.baseUrl}/api/schedules`);
       if (!response.ok) throw new Error('Failed to fetch schedules');
       const data = await response.json();
       return data.schedules || [];
@@ -860,7 +843,7 @@ export class HaApiClient {
   }
 
   async saveSchedule(schedule: any): Promise<Schedule> {
-    const response = await fetch(`${this.baseUrl}/api/schedules`, {
+    const response = await authFetch(`${this.baseUrl}/api/schedules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(schedule),
@@ -871,7 +854,7 @@ export class HaApiClient {
   }
 
   async setScheduleEnabled(id: string, enabled: boolean): Promise<void> {
-    await fetch(`${this.baseUrl}/api/schedules/${id}/enable`, {
+    await authFetch(`${this.baseUrl}/api/schedules/${id}/enable`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -879,12 +862,12 @@ export class HaApiClient {
   }
 
   async deleteSchedule(id: string): Promise<void> {
-    await fetch(`${this.baseUrl}/api/schedules/${id}`, { method: 'DELETE' });
+    await authFetch(`${this.baseUrl}/api/schedules/${id}`, { method: 'DELETE' });
   }
 
   async getEntities(): Promise<HaEntity[]> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ha/entities`);
+      const response = await authFetch(`${this.baseUrl}/api/ha/entities`);
       if (!response.ok) throw new Error('Failed to fetch entities');
       const data = await response.json();
       return data.entities || [];
@@ -898,7 +881,7 @@ export class HaApiClient {
 
   async getAiConfig(): Promise<AiConfig> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ai/config`);
+      const response = await authFetch(`${this.baseUrl}/api/ai/config`);
       if (!response.ok) throw new Error('Failed to fetch AI config');
       return await response.json();
     } catch (error: any) {
@@ -908,7 +891,7 @@ export class HaApiClient {
   }
 
   async aiChat(messages: AiChatMessage[]): Promise<AiChatResponse> {
-    const response = await fetch(`${this.baseUrl}/api/ai/chat`, {
+    const response = await authFetch(`${this.baseUrl}/api/ai/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ messages }),
@@ -921,7 +904,7 @@ export class HaApiClient {
   }
 
   async executeAiActions(token: string): Promise<AiActionResult[]> {
-    const response = await fetch(`${this.baseUrl}/api/ai/actions/execute`, {
+    const response = await authFetch(`${this.baseUrl}/api/ai/actions/execute`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
@@ -932,7 +915,7 @@ export class HaApiClient {
   }
 
   async generateAiAutomation(description: string): Promise<AiAutomationResult> {
-    const response = await fetch(`${this.baseUrl}/api/ai/automation`, {
+    const response = await authFetch(`${this.baseUrl}/api/ai/automation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ description }),
@@ -946,7 +929,7 @@ export class HaApiClient {
 
   async getAiInsights(): Promise<{ insights: AiInsights; suggestions: AiSuggestion[]; haAvailable: boolean } | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ai/insights`);
+      const response = await authFetch(`${this.baseUrl}/api/ai/insights`);
       if (!response.ok) throw new Error('Failed to fetch insights');
       return await response.json();
     } catch (error: any) {
@@ -956,7 +939,7 @@ export class HaApiClient {
   }
 
   async getAiObservations(): Promise<string[]> {
-    const response = await fetch(`${this.baseUrl}/api/ai/insights/observation`, { method: 'POST' });
+    const response = await authFetch(`${this.baseUrl}/api/ai/insights/observation`, { method: 'POST' });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data?.error || 'Could not generate observations');
     return data.observations || [];
@@ -964,7 +947,7 @@ export class HaApiClient {
 
   async getAiEnergy(): Promise<EnergySummary | null> {
     try {
-      const response = await fetch(`${this.baseUrl}/api/ai/energy`);
+      const response = await authFetch(`${this.baseUrl}/api/ai/energy`);
       if (!response.ok) throw new Error('Failed to fetch energy data');
       const data = await response.json();
       return data.energy || null;
@@ -978,7 +961,7 @@ export class HaApiClient {
 // Export a singleton instance
 export const haClient = new HaApiClient();
 
-// Initialize WebSocket connection
+// Connect on page load only when a saved session exists.
 haClient.connectWebSocket();
 
 // Backward compatibility exports

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
 import { Navigation } from './components/Navigation';
 import { Dashboard } from './pages/Dashboard';
@@ -8,8 +9,28 @@ import { AutomationBuilder } from './pages/AutomationBuilder';
 import { ActivityHistory } from './pages/ActivityHistory';
 import { Assistant } from './pages/Assistant';
 import { Settings } from './pages/Settings';
+import { Login } from './pages/Login';
+import { useAuth } from './hooks/useAuth';
+import { haClient } from './services/homeAssistantService';
 
 function App() {
+  const { authenticated } = useAuth();
+
+  useEffect(() => {
+    if (authenticated) haClient.connectWebSocket();
+    else haClient.disconnectWebSocket();
+  }, [authenticated]);
+
+  if (!authenticated) {
+    return (
+      <Router>
+        <Routes>
+          <Route path="*" element={<Login />} />
+        </Routes>
+      </Router>
+    );
+  }
+
   return (
     <Router>
       <Navigation />
@@ -26,6 +47,7 @@ function App() {
           <Route path="activity" element={<ActivityHistory />} />
           <Route path="assistant" element={<Assistant />} />
           <Route path="settings" element={<Settings />} />
+          <Route path="*" element={<Dashboard />} />
         </Routes>
       </div>
     </Router>

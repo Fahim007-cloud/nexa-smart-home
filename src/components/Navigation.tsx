@@ -1,4 +1,9 @@
+import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
+import { LogOut } from 'lucide-react';
+import { logout } from '../services/authService';
+import { haClient } from '../services/homeAssistantService';
+import { useAuth } from '../hooks/useAuth';
 
 interface NavigationItem {
   key: string;
@@ -22,10 +27,24 @@ const linkClass = ({ isActive }: { isActive: boolean }) =>
   }`;
 
 export const Navigation: React.FC = () => {
+  const { email } = useAuth();
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      haClient.disconnectWebSocket();
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+
   return (
     <nav className="fixed top-0 left-0 right-0 z-50 bg-white/80 backdrop-blur-lg border-b border-gray-200">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2">
-        <div className="flex items-center justify-between h-11">
+        <div className="flex items-center justify-between h-11 gap-3">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 flex items-center justify-center">
               <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -40,6 +59,20 @@ export const Navigation: React.FC = () => {
                 {item.label}
               </NavLink>
             ))}
+          </div>
+          <div className="flex items-center gap-2 sm:gap-3">
+            {email && (
+              <span className="hidden lg:inline text-xs text-gray-500 whitespace-nowrap">{email}</span>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white/80 px-2.5 py-1.5 text-xs sm:text-sm font-medium text-gray-600 hover:text-indigo-600 hover:border-indigo-200 disabled:opacity-60 transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>{loggingOut ? 'Signing out...' : 'Logout'}</span>
+            </button>
           </div>
         </div>
         <div className="flex md:hidden items-center gap-5 overflow-x-auto text-sm h-8">

@@ -20,6 +20,19 @@ import {
 } from './aiService.js';
 import { computeInsights, computeSuggestions } from './insights.js';
 import {
+  clearLoginFailures,
+  getClientIp,
+  getLoginBlock,
+  isAuthConfigured,
+  issueAccessToken,
+  recordLoginFailure,
+  requireAuth,
+  revokeToken,
+  verifyAccessToken,
+  verifyCredentials,
+  type AuthRequest,
+} from './auth.js';
+import {
   addEnergySamples,
   buildEnergySummary,
   energyKwh,
@@ -72,6 +85,74 @@ app.use(cors({
 }));
 
 app.use(express.json());
+
+// ===== Authentication =====
+// Login is the only public /api route. All other /api routes need a valid JWT.
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  if (!isAuthConfigured()) {
+    return res.status(503).json({
+      success: false,
+      error: 'Admin login is not configured on the server',
+    });
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!email || !password || email.length > 254 || password.length > 200) {
+    return res.status(400).json({ success: false, error: 'Email and password are required' });
+  }
+
+  const ip = getClientIp(req);
+  const block = getLoginBlock(ip, email);
+  if (block.blocked) {
+    res.setHeader('Retry-After', String(block.retryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      error: `Too many failed attempts. Try again in ${block.retryAfterSeconds} seconds.`,
+      retryAfterSeconds: block.retryAfterSeconds,
+    });
+  }
+
+  try {
+    const ok = await verifyCredentials(email, password);
+    if (!ok) {
+      recordLoginFailure(ip, email);
+      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+    }
+
+    clearLoginFailures(ip, email);
+    const { token, expiresInSeconds, expiresAt } = issueAccessToken(email);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      token,
+      expiresInSeconds,
+      expiresAt,
+      user: { email },
+    });
+  } catch (error) {
+    console.error('Login failed:', error);
+    return res.status(500).json({ success: false, error: 'Login failed' });
+  }
+});
+
+// Current user (used by the frontend to check a saved session)
+app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
+  const auth = (req as AuthRequest).auth;
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, user: { email: auth?.email || '' } });
+});
+
+// Logout: revoke this token and close WebSocket clients that use it
+app.post('/api/auth/logout', requireAuth, (req: Request, res: Response) => {
+  const auth = (req as AuthRequest).auth;
+  if (auth) revokeToken(auth.jti, auth.exp);
+  closeWebSocketClientsForToken(auth?.jti);
+  res.json({ success: true });
+});
+
+// Protect every other /api route (Home Assistant, AI, automations, activity, timers)
+app.use('/api', requireAuth);
 
 // Home Assistant configuration
 const HA_BASE_URL = process.env.HA_BASE_URL || 'http://localhost:8123';
@@ -152,6 +233,22 @@ const lightTimers: LightTimer[] = [];
 
 // Connected frontend WebSocket clients
 const frontendClients: Set<WebSocket> = new Set();
+// Token id (jti) for each authenticated frontend WebSocket client
+const wsTokenJtis = new Map<WebSocket, string>();
+
+function closeWebSocketClientsForToken(jti?: string): void {
+  if (!jti) return;
+  for (const [socket, socketJti] of wsTokenJtis) {
+    if (socketJti !== jti) continue;
+    wsTokenJtis.delete(socket);
+    frontendClients.delete(socket);
+    try {
+      socket.close(4401, 'Session ended');
+    } catch {
+      // The socket may already be closed
+    }
+  }
+}
 
 // Home Assistant connection state
 type HaWsStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -2464,12 +2561,35 @@ const server = app.listen(PORT, () => {
   }
 });
 
-// WebSocket server for frontend clients
-const wss = new WebSocketServer({ server, path: '/ws' });
+// WebSocket server for frontend clients.
+// The browser sends its JWT as ?token=... because browser WebSockets cannot
+// set an Authorization header. The token is checked before the upgrade.
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  verifyClient: (info, done) => {
+    let token = '';
+    try {
+      const url = new URL(info.req.url || '', 'http://localhost');
+      token = url.searchParams.get('token') || '';
+    } catch {
+      token = '';
+    }
+    const payload = token ? verifyAccessToken(token) : null;
+    if (!payload) {
+      done(false, 401, 'Unauthorized');
+      return;
+    }
+    (info.req as unknown as { auth?: unknown }).auth = payload;
+    done(true);
+  },
+});
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  const auth = (req as unknown as { auth?: { jti?: string } }).auth;
   console.log('Frontend client connected via WebSocket');
   frontendClients.add(ws);
+  if (auth?.jti) wsTokenJtis.set(ws, auth.jti);
 
   // Send current activity events on connect
   ws.send(
@@ -2483,6 +2603,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     console.log('Frontend client disconnected');
     frontendClients.delete(ws);
+    wsTokenJtis.delete(ws);
   });
 
   ws.on('error', (error) => {
