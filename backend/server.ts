@@ -3,6 +3,8 @@ import type { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
 import { WebSocket, WebSocketServer } from 'ws';
+import fetchHA, { type RequestInit as NodeFetchRequestInit } from 'node-fetch';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 import {
   addActivity,
   clearActivities,
@@ -75,16 +77,60 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Allow the frontend to call the backend from any host it is opened from.
-// This includes localhost, LAN addresses and Tailscale addresses.
-// No credentials or API keys are sent from the browser; they stay on the backend.
+// Render runs behind a reverse proxy. Trust one proxy hop so req.ip is the real
+// client IP (used by the login rate limiter).
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+// Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
+// list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
+// When it is not set, only local Vite development origins are allowed.
+const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, '').toLowerCase())
+  .filter(Boolean);
+const allowedOrigins = new Set(CORS_ORIGINS.length > 0 ? CORS_ORIGINS : DEFAULT_DEV_ORIGINS);
+
+function isOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return false;
+  const normalized = origin.trim().replace(/\/+$/, '').toLowerCase();
+  return allowedOrigins.has(normalized);
+}
+
+// Basic security headers for API responses.
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+// Reject browser requests from origins that are not on the allowlist.
+// Requests without an Origin header (curl, server-to-server, health checks) pass
+// through; they still need a valid JWT for every protected API route.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && !isOriginAllowed(origin)) {
+    return res.status(403).json({ success: false, error: 'Origin not allowed' });
+  }
+  next();
+});
+
 app.use(cors({
-  origin: true,
+  origin: (origin, callback) => {
+    // No Origin header: not a cross-origin browser request.
+    if (!origin || isOriginAllowed(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(null, false);
+  },
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization'],
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
 
 // ===== Authentication =====
 // Login is the only public /api route. All other /api routes need a valid JWT.
@@ -97,7 +143,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   }
 
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  // Ignore accidental leading/trailing spaces from copy-paste or autofill.
+  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
   if (!email || !password || email.length > 254 || password.length > 200) {
     return res.status(400).json({ success: false, error: 'Email and password are required' });
   }
@@ -159,19 +206,30 @@ const HA_BASE_URL = process.env.HA_BASE_URL || 'http://localhost:8123';
 const HA_ACCESS_TOKEN = process.env.HA_ACCESS_TOKEN || '';
 const WS_BASE_URL = process.env.WS_BASE_URL || HA_BASE_URL.replace('http://', 'ws://').replace('https://', 'wss://');
 
+// Optional SOCKS5 proxy for Home Assistant traffic only (Tailscale userspace proxy).
+// When SOCKS_PROXY_URL is empty, Home Assistant is reached directly (local development).
+const SOCKS_PROXY_URL = (process.env.SOCKS_PROXY_URL || '').trim();
+const haProxyAgent = SOCKS_PROXY_URL ? new SocksProxyAgent(SOCKS_PROXY_URL) : undefined;
+console.log(
+  haProxyAgent
+    ? 'Home Assistant traffic will use the configured SOCKS5 proxy'
+    : 'Home Assistant traffic will use a direct connection',
+);
+
 // Helper: fetch from Home Assistant with timeout
-async function fetchFromHA(path: string, options: RequestInit = {}): Promise<any> {
+async function fetchFromHA(path: string, options: NodeFetchRequestInit = {}): Promise<any> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetch(`${HA_BASE_URL}${path}`, {
+    const response = await fetchHA(`${HA_BASE_URL}${path}`, {
       ...options,
       headers: {
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
         'Content-Type': 'application/json',
-        ...options.headers,
+        ...(options.headers as Record<string, string> | undefined),
       },
+      ...(haProxyAgent ? { agent: haProxyAgent } : {}),
       signal: controller.signal,
     });
 
@@ -193,18 +251,27 @@ async function callHaService(
   entityId: string,
   data: Record<string, unknown> = {},
 ): Promise<void> {
-  const response = await fetch(`${HA_BASE_URL}/api/services/${domain}/${service}`, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ entity_id: entityId, ...data }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`HA service error: ${response.status} - ${errorText}`);
+  try {
+    const response = await fetchHA(`${HA_BASE_URL}/api/services/${domain}/${service}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ entity_id: entityId, ...data }),
+      ...(haProxyAgent ? { agent: haProxyAgent } : {}),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`HA service error: ${response.status} - ${errorText}`);
+    }
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -299,8 +366,9 @@ async function checkHaRest(force = false): Promise<void> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
-      const response = await fetch(`${HA_BASE_URL}/api/`, {
+      const response = await fetchHA(`${HA_BASE_URL}/api/`, {
         headers: { Authorization: `Bearer ${HA_ACCESS_TOKEN}` },
+        ...(haProxyAgent ? { agent: haProxyAgent } : {}),
         signal: controller.signal,
       });
       if (response.ok) {
@@ -380,6 +448,7 @@ function connectToHaWebSocket(): void {
   try {
     socket = new WebSocket(buildHaWsUrl(), {
       headers: { Authorization: `Bearer ${HA_ACCESS_TOKEN}` },
+      ...(haProxyAgent ? { agent: haProxyAgent } : {}),
     });
   } catch {
     setHaWsStatus('error', 'Could not create the Home Assistant WebSocket');
@@ -1074,16 +1143,7 @@ function checkLightTimers(entityId: string, newState: string) {
     if (newState === 'on') {
       setTimeout(() => {
         // Turn off the light via HA API
-        fetch(`${HA_BASE_URL}/api/services/light/turn_off`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            entity_id: entityId,
-          }),
-        }).catch((err) => {
+        callHaService('light', 'turn_off', entityId).catch((err) => {
           console.error('Error auto-turning off light:', err);
         });
 
@@ -1115,17 +1175,13 @@ function checkLightTimers(entityId: string, newState: string) {
   });
 }
 
-// Health check endpoint
-app.get('/health', async (_req: Request, res: Response) => {
-  await checkHaRest();
-  const ha = haStatusPayload();
+// Health check endpoint (public, minimal information for uptime checks).
+// Detailed Home Assistant status is available on the authenticated /api/status route.
+app.get('/health', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    haWsConnected: haWsStatus === 'connected',
-    backend: { status: 'connected', uptimeSeconds: Math.round(process.uptime()) },
-    ha,
-    lastSync,
   });
 });
 
@@ -1250,21 +1306,7 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, async (req: Reques
     const newState = currentState === 'on' ? 'off' : 'on';
 
     // Call HA service to toggle
-    const serviceResponse = await fetch(`${HA_BASE_URL}/api/services/light/turn_${newState}`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        entity_id,
-      }),
-    });
-
-    if (!serviceResponse.ok) {
-      const errorText = await serviceResponse.text();
-      throw new Error(`HA API error: ${serviceResponse.status} - ${errorText}`);
-    }
+    await callHaService('light', newState === 'on' ? 'turn_on' : 'turn_off', entity_id);
 
     // Manual control from the UI creates a temporary override for automations
     // that would change the same light. The automations stay enabled.
@@ -1904,12 +1946,16 @@ app.delete('/api/schedules/:id', (req: Request, res: Response) => {
 // Connection test endpoint
 app.get('/api/ha/test-connection', requireHaConfig, async (req: Request, res: Response) => {
   try {
-    const response = await fetch(`${HA_BASE_URL}/api/auth`, {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const response = await fetchHA(`${HA_BASE_URL}/api/auth`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
       },
-    });
+      ...(haProxyAgent ? { agent: haProxyAgent } : {}),
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeoutId));
 
     const result: { configured: boolean; reachable: boolean; user?: string } = {
       configured: Boolean(HA_ACCESS_TOKEN),
@@ -2537,6 +2583,12 @@ function startEnergySampler(): void {
 
 // Error handling middleware
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({ error: 'Request body too large' });
+  }
+  if (err instanceof SyntaxError && (err as { status?: number }).status === 400 && 'body' in err) {
+    return res.status(400).json({ error: 'Invalid JSON body' });
+  }
   console.error('Server error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });
@@ -2568,6 +2620,14 @@ const wss = new WebSocketServer({
   server,
   path: '/ws',
   verifyClient: (info, done) => {
+    // Browsers always send Origin on WebSocket upgrades. Check it against the
+    // same allowlist as HTTP CORS. Non-browser clients without Origin still
+    // need a valid JWT below.
+    const origin = typeof info.req.headers.origin === 'string' ? info.req.headers.origin : '';
+    if (origin && !isOriginAllowed(origin)) {
+      done(false, 403, 'Origin not allowed');
+      return;
+    }
     let token = '';
     try {
       const url = new URL(info.req.url || '', 'http://localhost');

@@ -1,0 +1,47 @@
+# Render blueprint for the NEXA backend.
+# Deploy from this repository using "New > Blueprint".
+# Secrets are marked sync: false and must be filled in the Render dashboard.
+services:
+  - type: web
+    name: nexa-smart-home-backend
+    runtime: docker
+    plan: free
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: CORS_ORIGINS
+        sync: false
+      - key: TS_AUTHKEY
+        sync: false
+      - key: TS_HOSTNAME
+        value: nexa-smart-home-render
+      - key: HA_BASE_URL
+        value: http://100.102.183.41:8123
+      - key: WS_BASE_URL
+        value: ws://100.102.183.41:8123/api/websocket
+      - key: SOCKS_PROXY_URL
+        value: socks5://127.0.0.1:1055
+      - key: HA_ACCESS_TOKEN
+        sync: false
+      - key: AI_PROVIDER
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_BASE_URL
+        sync: false
+      - key: AI_MODEL
+        sync: false
+      - key: AUTH_ADMIN_EMAIL
+        sync: false
+      - key: AUTH_ADMIN_PASSWORD_HASH
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: JWT_EXPIRES_IN
+        value: 12h
+      - key: AUTH_LOGIN_MAX_ATTEMPTS
+        value: "5"
+      - key: AUTH_LOGIN_WINDOW_MINUTES
+        value: "15"
