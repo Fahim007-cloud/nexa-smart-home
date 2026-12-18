@@ -132,7 +132,10 @@ app.use(cors({
     callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+  credentials: true,
+  optionsSuccessStatus: 204,
+  preflightContinue: false,
 }));
 
 app.use(express.json({ limit: '100kb' }));

@@ -141,6 +141,7 @@ async function main() {
 
     r = await req(3121, '/health', { origin: PREVIEW_ORIGIN });
     check('Firebase preview origin is accepted alongside configured origins', r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
+    check('Firebase preview response allows credentials', r.headers.get('access-control-allow-credentials') === 'true');
 
     // ----- Disallowed origin -----
     r = await req(3121, '/health', { origin: BAD_ORIGIN });
@@ -195,6 +196,30 @@ async function main() {
     check(
       'preflight allows credentials without wildcard origin',
       previewPreflight.headers.get('access-control-allow-credentials') === 'true' && previewPreflight.headers.get('access-control-allow-origin') !== '*',
+    );
+    const previewAllowMethods = (previewPreflight.headers.get('access-control-allow-methods') || '').toUpperCase();
+    check('preview preflight allows GET, POST, PUT and DELETE', ['GET', 'POST', 'PUT', 'DELETE'].every((m) => previewAllowMethods.includes(m)), previewAllowMethods);
+    const previewAllowHeaders = (previewPreflight.headers.get('access-control-allow-headers') || '').toLowerCase();
+    check(
+      'preview preflight allows Content-Type, Authorization and X-Request-Id',
+      ['content-type', 'authorization', 'x-request-id'].every((h) => previewAllowHeaders.includes(h)),
+      previewAllowHeaders,
+    );
+
+    const previewProtectedPreflight = await req(3121, '/api/status', {
+      method: 'OPTIONS',
+      origin: PREVIEW_ORIGIN,
+      headers: {
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'authorization,x-request-id',
+      },
+    });
+    check('preflight to a protected route is handled before authentication', previewProtectedPreflight.status === 204, `status=${previewProtectedPreflight.status}`);
+    check(
+      'protected-route preflight echoes preview origin with credentials and no wildcard',
+      previewProtectedPreflight.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN &&
+        previewProtectedPreflight.headers.get('access-control-allow-credentials') === 'true' &&
+        previewProtectedPreflight.headers.get('access-control-allow-origin') !== '*',
     );
 
     // ----- Security headers -----
@@ -295,7 +320,10 @@ async function main() {
     r = await req(3122, '/health', { origin: 'http://127.0.0.1:5173' });
     check('dev origin http://127.0.0.1:5173 is allowed by default', r.status === 200 && r.headers.get('access-control-allow-origin') === 'http://127.0.0.1:5173');
     r = await req(3122, '/health', { origin: PREVIEW_ORIGIN });
-    check('Firebase preview origin is accepted with CORS_ORIGINS empty', r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
+    check(
+      'Firebase preview origin is accepted with CORS_ORIGINS empty',
+      r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN && r.headers.get('access-control-allow-credentials') === 'true',
+    );
     r = await req(3122, '/health', { origin: ALLOWED_ORIGIN });
     check('other origins are rejected when CORS_ORIGINS is empty', r.status === 403, `status=${r.status}`);
   } finally {
