@@ -371,6 +371,7 @@ export class HaApiClient {
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private isConnecting = false;
+  private wsConnectGeneration = 0;
 
   // Listeners
   private stateChangeListeners: Set<StateChangeListener> = new Set();
@@ -398,23 +399,53 @@ export class HaApiClient {
   public connectWebSocket() {
     if (this.isConnecting || (this.ws && this.ws.readyState === WebSocket.OPEN)) return;
 
-    // The backend WebSocket needs the same JWT as the REST API.
-    const token = getAuthToken();
-    if (!token) return;
+    // An authenticated session is required before requesting a WS ticket.
+    if (!getAuthToken()) return;
 
     this.isConnecting = true;
+    const generation = ++this.wsConnectGeneration;
+    void this.openWebSocketWithTicket(generation);
+  }
 
+  private async openWebSocketWithTicket(generation: number) {
     try {
-      const separator = this.wsUrl.includes('?') ? '&' : '?';
-      this.ws = new WebSocket(`${this.wsUrl}${separator}token=${encodeURIComponent(token)}`);
+      // The JWT stays in the Authorization header of this REST request. Only
+      // the single-use ticket below is placed in the WebSocket URL.
+      const response = await authFetch(`${this.baseUrl}/api/auth/ws-ticket`, { method: 'POST' });
+      if (generation !== this.wsConnectGeneration) return;
 
-      this.ws.onopen = () => {
+      const data = await response.json().catch(() => ({}));
+      if (generation !== this.wsConnectGeneration) return;
+
+      const ticket = response.ok && typeof data?.ticket === 'string' ? data.ticket : '';
+      if (!ticket) {
+        // A 401 already cleared the session in authFetch, so scheduleReconnect
+        // stops; other failures retry and request a fresh ticket.
+        this.isConnecting = false;
+        this.connectionListeners.forEach((cb) => cb(false));
+        this.scheduleReconnect(generation);
+        return;
+      }
+
+      // Stop if the session ended while the ticket request was in flight.
+      if (!getAuthToken()) {
+        this.isConnecting = false;
+        this.connectionListeners.forEach((cb) => cb(false));
+        return;
+      }
+
+      const separator = this.wsUrl.includes('?') ? '&' : '?';
+      const ws = new WebSocket(`${this.wsUrl}${separator}ticket=${encodeURIComponent(ticket)}`);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
         this.isConnecting = false;
         this.reconnectAttempts = 0;
         this.connectionListeners.forEach((cb) => cb(true));
       };
 
-      this.ws.onmessage = (event) => {
+      ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data.toString());
 
@@ -457,28 +488,31 @@ export class HaApiClient {
         }
       };
 
-      this.ws.onerror = () => {
+      ws.onerror = () => {
         // The close handler schedules the reconnect
       };
 
-      this.ws.onclose = () => {
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
         this.isConnecting = false;
         this.ws = null;
         this.connectionListeners.forEach((cb) => cb(false));
         this.scheduleReconnect();
       };
     } catch (error) {
-      console.error('Failed to create WebSocket:', error);
+      if (generation !== this.wsConnectGeneration) return;
+      console.error('Failed to open WebSocket:', error);
       this.isConnecting = false;
       this.connectionListeners.forEach((cb) => cb(false));
-      this.scheduleReconnect();
+      this.scheduleReconnect(generation);
     }
   }
 
-  private scheduleReconnect() {
+  private scheduleReconnect(generation = this.wsConnectGeneration) {
     if (this.reconnectTimeout) return;
     // Do not reconnect after logout or an expired session.
     if (!getAuthToken()) return;
+    if (generation !== this.wsConnectGeneration) return;
     const delay = Math.min(30_000, 1000 * 2 ** this.reconnectAttempts);
     this.reconnectAttempts += 1;
 
@@ -489,13 +523,16 @@ export class HaApiClient {
   }
 
   disconnectWebSocket() {
+    this.wsConnectGeneration += 1;
+    this.isConnecting = false;
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.close();
     }
     this.connectionListeners.forEach((cb) => cb(false));
   }

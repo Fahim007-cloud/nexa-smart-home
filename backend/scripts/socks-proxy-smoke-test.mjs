@@ -14,6 +14,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { ensureTestRedis } from './test-redis.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -39,6 +40,7 @@ const token = jwt.sign(
   { algorithm: 'HS256', expiresIn: '10m' },
 );
 
+let testRedis;
 let failures = 0;
 function check(name, cond, extra = '') {
   if (cond) console.log(`PASS  ${name}`);
@@ -188,7 +190,14 @@ async function startBackend(port, extraEnv) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexa-smoke-'));
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: backendDir,
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, ...extraEnv },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      DATA_DIR: dataDir,
+      // Always use the disposable test Redis, never a production REDIS_URL.
+      REDIS_URL: testRedis ? testRedis.url : '',
+      ...extraEnv,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -223,6 +232,7 @@ async function main() {
   console.log(`mock socks5=127.0.0.1:${proxyPort} mock HA=${haBase} mock AI=http://127.0.0.1:${aiPort}`);
 
   let backend;
+  testRedis = await ensureTestRedis();
   try {
     // ----- Mode 1: proxy enabled -----
     console.log('\nMode 1: SOCKS_PROXY_URL set');
@@ -328,6 +338,7 @@ async function main() {
     backend = null;
   } finally {
     await stopBackend(backend);
+    if (testRedis) await testRedis.stop();
     proxyServer.close();
     haWss.close();
     haServer.close();

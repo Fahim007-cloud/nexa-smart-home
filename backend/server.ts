@@ -2,6 +2,7 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
+import helmet from 'helmet';
 import { WebSocket, WebSocketServer } from 'ws';
 import fetchHA, { type RequestInit as NodeFetchRequestInit } from 'node-fetch';
 import { SocksProxyAgent } from 'socks-proxy-agent';
@@ -15,14 +16,51 @@ import {
 import {
   AiError,
   chatCompletion,
-  checkRateLimit,
   getAiSettings,
   getPublicAiSettings,
   type ChatMessage,
 } from './aiService.js';
+import { initRedis, isSecurityStoreError } from './redis.js';
+import {
+  consumeWsTicketDetailed,
+  issueWsTicket,
+  rateLimitMiddleware,
+  readRateLimitEnv,
+  type RateLimitResult,
+} from './securityStore.js';
+import {
+  activityQuerySchema,
+  aiAutomationBodySchema,
+  aiChatBodySchema,
+  aiExecuteBodySchema,
+  auditAlertSummaryQuerySchema,
+  auditAlertsQuerySchema,
+  auditEventsQuerySchema,
+  automationBodySchema,
+  emptyBodySchema,
+  emptyQuerySchema,
+  enableBodySchema,
+  historyQuerySchema,
+  idParamsSchema,
+  lightControlBodySchema,
+  lightEntityParamsSchema,
+  loginBodySchema,
+  mfaDisableBodySchema,
+  mfaEnrollConfirmBodySchema,
+  mfaVerifyBodySchema,
+  overrideBodySchema,
+  parseAuditDateBound,
+  parseWith,
+  scheduleBodySchema,
+  timerBodySchema,
+} from './validation.js';
+import { getOrCreateRequestId, recordAuditEvent, serializeAlert, serializeAuditEvent, type AuditRequestLike } from './auditLog.js';
+import { queryAlerts, queryAuditEvents, summarizeAlerts } from './auditStore.js';
 import { computeInsights, computeSuggestions } from './insights.js';
 import {
   clearLoginFailures,
+  extractBearerToken,
+  getAdminEmail,
   getClientIp,
   getLoginBlock,
   isAuthConfigured,
@@ -30,10 +68,33 @@ import {
   recordLoginFailure,
   requireAuth,
   revokeToken,
-  verifyAccessToken,
+  verifyAccessTokenDetailed,
   verifyCredentials,
   type AuthRequest,
 } from './auth.js';
+import {
+  clearRefreshCookie,
+  isRefreshFamilyActive,
+  issueRefreshSession,
+  readRefreshTokenFromRequest,
+  revokeRefreshFamilyById,
+  revokeRefreshToken,
+  rotateRefreshToken,
+  setRefreshCookie,
+} from './refreshStore.js';
+import {
+  MfaUnavailableError,
+  confirmMfaEnrollment,
+  createMfaChallenge,
+  disableMfaForEmail,
+  getMfaEpoch,
+  getMfaStatus,
+  isMfaEnabled,
+  isMfaEncryptionConfigured,
+  startMfaEnrollment,
+  verifyMfaForDisable,
+  verifyMfaLogin,
+} from './mfa.js';
 import {
   addEnergySamples,
   buildEnergySummary,
@@ -74,6 +135,11 @@ import {
 
 dotenv.config();
 
+// Connect to Upstash Redis (or local Redis for development). If Redis is
+// unreachable the server still starts and health checks stay green, while
+// authentication, WebSocket tickets and rate limiting fail closed with 503.
+await initRedis();
+
 const app = express();
 const PORT = process.env.PORT || 3001;
 
@@ -81,6 +147,74 @@ const PORT = process.env.PORT || 3001;
 // client IP (used by the login rate limiter).
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
+
+// Baseline security headers for the API. This server only returns JSON, so the
+// CSP denies rendering it as a document; COEP stays disabled for API consumers.
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: {
+        defaultSrc: ["'none'"],
+        baseUri: ["'none'"],
+        formAction: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+    hsts: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: false,
+    },
+  }),
+);
+
+// Request ID for audit correlation. A safe client-supplied X-Request-Id is
+// accepted; otherwise a new UUID is generated. Response echoes the ID.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const requestId = getOrCreateRequestId(req);
+  (req as Request & { requestId?: string }).requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  next();
+});
+
+app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// Record every /api validation failure (HTTP 400) as a security.invalid_input
+// audit event before sending the response. Routes that emit a more specific
+// event can set res.locals.auditInvalidRecorded to skip this generic one.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const originalJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    if (
+      res.statusCode === 400 &&
+      req.path.startsWith('/api') &&
+      !res.locals.auditInvalidRecorded &&
+      !res.locals.auditInvalidPending
+    ) {
+      res.locals.auditInvalidPending = true;
+      const reason = typeof body?.error === 'string' ? body.error : 'Invalid request';
+      void recordAuditEvent({
+        eventType: 'security.invalid_input',
+        action: 'request.validate',
+        result: 'FAILURE',
+        req,
+        metadata: { reason, method: req.method, path: req.path },
+      }).finally(() => {
+        res.locals.auditInvalidPending = false;
+        res.locals.auditInvalidRecorded = true;
+        originalJson(body);
+      });
+      return res;
+    }
+    return originalJson(body);
+  }) as Response['json'];
+  next();
+});
 
 // Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
 // list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
@@ -114,9 +248,20 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 // Reject browser requests from origins that are not on the allowlist.
 // Requests without an Origin header (curl, server-to-server, health checks) pass
 // through; they still need a valid JWT for every protected API route.
-app.use((req: Request, res: Response, next: NextFunction) => {
+app.use(async (req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   if (origin && !isOriginAllowed(origin)) {
+    try {
+      await recordAuditEvent({
+        eventType: 'security.request.suspicious',
+        action: 'origin.rejected',
+        result: 'FAILURE',
+        req,
+        metadata: { reason: 'origin_not_allowed', origin, method: req.method, path: req.path },
+      });
+    } catch {
+      // Audit failures must never change the rejected response.
+    }
     return res.status(403).json({ success: false, error: 'Origin not allowed' });
   }
   next();
@@ -140,9 +285,181 @@ app.use(cors({
 
 app.use(express.json({ limit: '100kb' }));
 
+// ===== Shared rate limiting (Redis-backed) =====
+// Limits are stored in Redis so every backend instance enforces the same
+// counters. Override with environment variables if needed.
+const GLOBAL_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_GLOBAL_MAX', 300);
+const LOGIN_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_LOGIN_MAX', 20);
+const WS_TICKET_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_WS_TICKET_MAX', 30);
+const SENSITIVE_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_SENSITIVE_MAX', 60);
+const AUDIT_API_RATE_LIMIT_MAX = readRateLimitEnv('AUDIT_API_RATE_LIMIT_MAX', 60);
+const REFRESH_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_REFRESH_MAX', 30);
+const MFA_VERIFY_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_MFA_MAX', 10);
+const MFA_MANAGE_RATE_LIMIT_MAX = readRateLimitEnv('RATE_LIMIT_MFA_MANAGE_MAX', 10);
+
+const GLOBAL_LIMIT_MESSAGE = 'Too many requests. Please slow down and try again shortly.';
+const WS_TICKET_LIMIT_MESSAGE = 'Too many WebSocket ticket requests. Please wait a minute and try again.';
+
+const sessionRateKey = (req: Request) => `${getClientIp(req)}|${(req as AuthRequest).auth?.jti || 'anonymous'}`;
+
+async function auditRateLimitExceeded(
+  req: Request,
+  limiterName: string,
+  result: RateLimitResult,
+): Promise<void> {
+  await recordAuditEvent({
+    eventType: 'security.rate_limit.exceeded',
+    action: 'rate_limit.enforce',
+    result: 'FAILURE',
+    req,
+    metadata: {
+      limiter: limiterName,
+      limit: result.limit,
+      retryAfterSeconds: result.retryAfterSeconds,
+    },
+  });
+}
+
+const globalApiRateLimiter = rateLimitMiddleware({
+  name: 'global',
+  limit: GLOBAL_RATE_LIMIT_MAX,
+  key: (req) => getClientIp(req),
+  message: GLOBAL_LIMIT_MESSAGE,
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'global', result),
+});
+
+app.use('/api', globalApiRateLimiter);
+
+const loginRateLimiter = rateLimitMiddleware({
+  name: 'login-ip',
+  limit: LOGIN_RATE_LIMIT_MAX,
+  key: (req) => getClientIp(req),
+  message: 'Too many login attempts. Please wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'login-ip', result),
+});
+
+const wsTicketIpRateLimiter = rateLimitMiddleware({
+  name: 'ws-ticket-ip',
+  limit: WS_TICKET_RATE_LIMIT_MAX * 2,
+  key: (req) => getClientIp(req),
+  message: WS_TICKET_LIMIT_MESSAGE,
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ws-ticket-ip', result),
+});
+
+const wsTicketSessionRateLimiter = rateLimitMiddleware({
+  name: 'ws-ticket-session',
+  limit: WS_TICKET_RATE_LIMIT_MAX,
+  key: (req) => (req as AuthRequest).auth?.jti || getClientIp(req),
+  message: WS_TICKET_LIMIT_MESSAGE,
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ws-ticket-session', result),
+});
+
+// Applied to state-changing endpoints (light control, timers, automations,
+// schedules, overrides, history/activity deletion, AI actions).
+const sensitiveRateLimiter = rateLimitMiddleware({
+  name: 'sensitive',
+  limit: SENSITIVE_RATE_LIMIT_MAX,
+  key: sessionRateKey,
+  message: GLOBAL_LIMIT_MESSAGE,
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'sensitive', result),
+});
+
+const aiChatRateLimiter = rateLimitMiddleware({
+  name: 'ai-chat',
+  limit: 20,
+  key: sessionRateKey,
+  message: 'Too many AI requests. Wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ai-chat', result),
+});
+const aiExecuteRateLimiter = rateLimitMiddleware({
+  name: 'ai-execute',
+  limit: 30,
+  key: sessionRateKey,
+  message: 'Too many action requests. Wait a minute.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ai-execute', result),
+});
+const aiAutomationRateLimiter = rateLimitMiddleware({
+  name: 'ai-automation',
+  limit: 8,
+  key: sessionRateKey,
+  message: 'Too many generation requests. Wait a minute.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ai-automation', result),
+});
+const aiObservationRateLimiter = rateLimitMiddleware({
+  name: 'ai-observation',
+  limit: 5,
+  key: sessionRateKey,
+  message: 'Too many AI observations. Wait a minute.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'ai-observation', result),
+});
+const auditApiRateLimiter = rateLimitMiddleware({
+  name: 'audit-api',
+  limit: AUDIT_API_RATE_LIMIT_MAX,
+  key: (req) => `audit|${sessionRateKey(req)}`,
+  message: 'Too many audit requests. Please wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'audit-api', result),
+});
+const refreshRateLimiter = rateLimitMiddleware({
+  name: 'refresh-ip',
+  limit: REFRESH_RATE_LIMIT_MAX,
+  key: (req) => getClientIp(req),
+  message: 'Too many session refresh requests. Please wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'refresh-ip', result),
+});
+const mfaVerifyRateLimiter = rateLimitMiddleware({
+  name: 'mfa-verify-ip',
+  limit: MFA_VERIFY_RATE_LIMIT_MAX,
+  key: (req) => getClientIp(req),
+  message: 'Too many verification attempts. Please wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'mfa-verify-ip', result),
+});
+const mfaManageRateLimiter = rateLimitMiddleware({
+  name: 'mfa-manage',
+  limit: MFA_MANAGE_RATE_LIMIT_MAX,
+  key: (req) => sessionRateKey(req),
+  message: 'Too many MFA requests. Please wait a minute and try again.',
+  onExceeded: (req, result) => auditRateLimitExceeded(req, 'mfa-manage', result),
+});
+
+// Administrator check shared by MFA management and the Stage 4 audit API.
+const requireAdmin = async (req: Request, res: Response, next: NextFunction) => {
+  const auth = (req as AuthRequest).auth;
+  const adminEmail = getAdminEmail();
+  if (!auth || !adminEmail || auth.email.toLowerCase() !== adminEmail) {
+    try {
+      await recordAuditEvent({
+        eventType: 'security.request.suspicious',
+        action: 'admin.authorize',
+        result: 'FAILURE',
+        req,
+        metadata: { reason: 'administrator_required', method: req.method, path: req.path },
+      });
+    } catch {
+      // Do not change the authorization response if audit fails.
+    }
+    return res.status(403).json({ success: false, error: 'Administrator access required' });
+  }
+  next();
+};
+
+async function createSessionForEmail(
+  email: string,
+  res: Response,
+  options: { mfaVerified: boolean; mfaEpoch: number },
+) {
+  const refresh = await issueRefreshSession(email, options);
+  const access = issueAccessToken(email, {
+    fid: refresh.familyId,
+    mfaVerified: options.mfaVerified,
+    mfaEpoch: options.mfaEpoch,
+  });
+  setRefreshCookie(res, refresh.token, refresh.expiresAt);
+  return { access, refresh };
+}
+
 // ===== Authentication =====
 // Login is the only public /api route. All other /api routes need a valid JWT.
-app.post('/api/auth/login', async (req: Request, res: Response) => {
+app.post('/api/auth/login', loginRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
   if (!isAuthConfigured()) {
     return res.status(503).json({
       success: false,
@@ -150,33 +467,84 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     });
   }
 
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  // Ignore accidental leading/trailing spaces from copy-paste or autofill.
-  const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-  if (!email || !password || email.length > 254 || password.length > 200) {
-    return res.status(400).json({ success: false, error: 'Email and password are required' });
+  const parsed = parseWith(loginBodySchema, req.body ?? {});
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
   }
-
+  const { email, password } = parsed.data;
   const ip = getClientIp(req);
-  const block = getLoginBlock(ip, email);
-  if (block.blocked) {
-    res.setHeader('Retry-After', String(block.retryAfterSeconds));
-    return res.status(429).json({
-      success: false,
-      error: `Too many failed attempts. Try again in ${block.retryAfterSeconds} seconds.`,
-      retryAfterSeconds: block.retryAfterSeconds,
-    });
-  }
 
   try {
+    const block = await getLoginBlock(ip, email);
+    if (block.blocked) {
+      res.setHeader('Retry-After', String(block.retryAfterSeconds));
+      await recordAuditEvent({
+        eventType: 'auth.account.locked',
+        action: 'auth.login',
+        result: 'FAILURE',
+        req,
+        actor: email,
+        metadata: { retryAfterSeconds: block.retryAfterSeconds },
+      });
+      return res.status(429).json({
+        success: false,
+        error: `Too many failed attempts. Try again in ${block.retryAfterSeconds} seconds.`,
+        retryAfterSeconds: block.retryAfterSeconds,
+      });
+    }
+
     const ok = await verifyCredentials(email, password);
     if (!ok) {
-      recordLoginFailure(ip, email);
+      await recordLoginFailure(ip, email);
+      await recordAuditEvent({
+        eventType: 'auth.login.failed',
+        action: 'auth.login',
+        result: 'FAILURE',
+        req,
+        actor: email,
+        metadata: { reason: 'invalid_credentials' },
+      });
       return res.status(401).json({ success: false, error: 'Invalid email or password' });
     }
 
-    clearLoginFailures(ip, email);
-    const { token, expiresInSeconds, expiresAt } = issueAccessToken(email);
+    await clearLoginFailures(ip, email);
+
+    // Stage 5: when TOTP MFA is enabled, do not issue a session here. Return a
+    // short-lived single-use challenge and finish authentication at /mfa/verify.
+    if (await isMfaEnabled(email)) {
+      if (!isMfaEncryptionConfigured()) {
+        return res.status(503).json({ success: false, error: 'MFA service unavailable' });
+      }
+      const challenge = await createMfaChallenge(email);
+      await recordAuditEvent({
+        eventType: 'auth.mfa.challenge.issued',
+        action: 'auth.login',
+        result: 'SUCCESS',
+        req,
+        actor: email,
+        metadata: { expiresInSeconds: challenge.expiresInSeconds, mfaRequired: true },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        mfaRequired: true,
+        mfaToken: challenge.mfaToken,
+        expiresInSeconds: challenge.expiresInSeconds,
+      });
+    }
+
+    const mfaEpoch = await getMfaEpoch(email);
+    const session = await createSessionForEmail(email, res, { mfaVerified: false, mfaEpoch });
+    const { token, expiresInSeconds, expiresAt, jti } = session.access;
+    await recordAuditEvent({
+      eventType: 'auth.login.success',
+      action: 'auth.login',
+      result: 'SUCCESS',
+      req,
+      actor: email,
+      sessionJti: jti,
+      metadata: { expiresInSeconds, mfaEnabled: false },
+    });
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       success: true,
@@ -186,8 +554,201 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       user: { email },
     });
   } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
     console.error('Login failed:', error);
     return res.status(500).json({ success: false, error: 'Login failed' });
+  }
+});
+
+// Stage 5 public MFA verification endpoint (completes password login).
+app.post('/api/auth/mfa/verify', mfaVerifyRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = parseWith(mfaVerifyBodySchema, req.body ?? {});
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+  try {
+    const result = await verifyMfaLogin(parsed.data.mfaToken, parsed.data.code);
+    if (result.status === 'ok') {
+      const session = await createSessionForEmail(result.email, res, {
+        mfaVerified: true,
+        mfaEpoch: result.mfaEpoch,
+      });
+      await recordAuditEvent({
+        eventType: 'auth.login.success',
+        action: 'auth.login',
+        result: 'SUCCESS',
+        req,
+        actor: result.email,
+        sessionJti: session.access.jti,
+        metadata: { expiresInSeconds: session.access.expiresInSeconds, mfaVerified: true, method: result.method },
+      });
+      await recordAuditEvent({
+        eventType: 'auth.mfa.verify.success',
+        action: 'mfa.verify',
+        result: 'SUCCESS',
+        req,
+        actor: result.email,
+        sessionJti: session.access.jti,
+        metadata: { method: result.method, recoveryRemaining: result.recoveryCodesRemaining },
+      });
+      if (result.method === 'recovery_code') {
+        await recordAuditEvent({
+          eventType: 'auth.mfa.recovery.used',
+          action: 'mfa.recovery',
+          result: 'SUCCESS',
+          req,
+          actor: result.email,
+          sessionJti: session.access.jti,
+          metadata: { recoveryRemaining: result.recoveryCodesRemaining },
+        });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        token: session.access.token,
+        expiresInSeconds: session.access.expiresInSeconds,
+        expiresAt: session.access.expiresAt,
+        user: { email: result.email },
+        mfaVerified: true,
+      });
+    }
+    if (result.status === 'failed') {
+      await recordAuditEvent({
+        eventType: 'auth.mfa.verify.failed',
+        action: 'mfa.verify',
+        result: 'FAILURE',
+        req,
+        actor: result.email,
+        metadata: { attempts: result.attempts, locked: result.locked },
+      });
+      if (result.locked) {
+        await recordAuditEvent({
+          eventType: 'auth.mfa.locked',
+          action: 'mfa.verify',
+          result: 'FAILURE',
+          req,
+          actor: result.email,
+          metadata: { attempts: result.attempts },
+        });
+        return res.status(429).json({
+          success: false,
+          error: 'Too many verification attempts. Sign in again.',
+        });
+      }
+      return res.status(401).json({ success: false, error: 'Invalid verification code' });
+    }
+    if (result.status === 'locked') {
+      await recordAuditEvent({
+        eventType: 'auth.mfa.locked',
+        action: 'mfa.verify',
+        result: 'FAILURE',
+        req,
+        metadata: { reason: 'attempt_limit' },
+      });
+      return res.status(429).json({ success: false, error: 'Too many verification attempts. Sign in again.' });
+    }
+    await recordAuditEvent({
+      eventType: 'auth.mfa.verify.failed',
+      action: 'mfa.verify',
+      result: 'FAILURE',
+      req,
+      metadata: { reason: 'invalid_challenge' },
+    });
+    return res.status(401).json({ success: false, error: 'Verification challenge expired. Sign in again.' });
+  } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
+    console.error('MFA verification failed:', error);
+    return res.status(500).json({ success: false, error: 'Verification failed' });
+  }
+});
+
+// Stage 5 refresh-token rotation. The refresh token is read only from the
+// HttpOnly cookie and is never returned in JSON or logs.
+app.post('/api/auth/refresh', refreshRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const token = readRefreshTokenFromRequest(req);
+    if (!token) {
+      clearRefreshCookie(res);
+      res.setHeader('Cache-Control', 'no-store');
+      await recordAuditEvent({
+        eventType: 'auth.refresh.failed',
+        action: 'auth.refresh',
+        result: 'FAILURE',
+        req,
+        metadata: { reason: 'missing' },
+      });
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    const outcome = await rotateRefreshToken(token);
+    try {
+    const result = outcome.result;
+    if (result.status === 'ok') {
+      const access = issueAccessToken(result.email, {
+        fid: result.familyId,
+        mfaVerified: result.mfaVerified,
+        mfaEpoch: result.mfaEpoch,
+      });
+      setRefreshCookie(res, result.token, result.expiresAt);
+      await recordAuditEvent({
+        eventType: 'auth.refresh.rotated',
+        action: 'auth.refresh',
+        result: 'SUCCESS',
+        req,
+        actor: result.email,
+        sessionJti: access.jti,
+        metadata: { expiresInSeconds: access.expiresInSeconds, mfaVerified: result.mfaVerified },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        token: access.token,
+        expiresInSeconds: access.expiresInSeconds,
+        expiresAt: access.expiresAt,
+        user: { email: result.email },
+      });
+    }
+    if (result.status === 'in_progress') {
+      res.setHeader('Retry-After', '1');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(409).json({ success: false, error: 'Refresh already in progress' });
+    }
+    clearRefreshCookie(res);
+    res.setHeader('Cache-Control', 'no-store');
+    if (result.status === 'reused') {
+      if (result.familyId) closeWebSocketClientsForFamily(result.familyId);
+      await recordAuditEvent({
+        eventType: 'auth.refresh.reuse_detected',
+        action: 'auth.refresh',
+        result: 'FAILURE',
+        req,
+        actor: result.email,
+        metadata: { reason: 'refresh_token_reuse', familyRevoked: true },
+      });
+      await recordAuditEvent({
+        eventType: 'auth.refresh.failed',
+        action: 'auth.refresh',
+        result: 'FAILURE',
+        req,
+        actor: result.email,
+        metadata: { reason: 'reused' },
+      });
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    await recordAuditEvent({
+      eventType: 'auth.refresh.failed',
+      action: 'auth.refresh',
+      result: 'FAILURE',
+      req,
+      metadata: { reason: result.status },
+    });
+    return res.status(401).json({ success: false, error: 'Authentication required' });
+    } finally {
+      await outcome.release();
+    }
+  } catch (error) {
+    if (isSecurityStoreError(error)) return next(error);
+    console.error('Refresh failed:', error);
+    return res.status(500).json({ success: false, error: 'Unable to refresh session' });
   }
 });
 
@@ -198,16 +759,391 @@ app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
   res.json({ success: true, user: { email: auth?.email || '' } });
 });
 
-// Logout: revoke this token and close WebSocket clients that use it
-app.post('/api/auth/logout', requireAuth, (req: Request, res: Response) => {
+// ===== Stage 5 MFA management (administrator only) =====
+
+app.get('/api/auth/mfa/status', requireAuth, requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   const auth = (req as AuthRequest).auth;
-  if (auth) revokeToken(auth.jti, auth.exp);
-  closeWebSocketClientsForToken(auth?.jti);
-  res.json({ success: true });
+  if (!auth) return res.status(401).json({ success: false, error: 'Authentication required' });
+  try {
+    const status = await getMfaStatus(auth.email);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ success: true, ...status });
+  } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
+    return next(error);
+  }
+});
+
+app.post('/api/auth/mfa/enroll/start', requireAuth, requireAdmin, mfaManageRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const auth = (req as AuthRequest).auth;
+  if (!auth) return res.status(401).json({ success: false, error: 'Authentication required' });
+  const queryParsed = parseWith(emptyQuerySchema, { ...req.query });
+  if (!queryParsed.ok) return res.status(400).json({ success: false, error: queryParsed.error });
+  const bodyParsed = parseWith(emptyBodySchema, req.body);
+  if (!bodyParsed.ok) return res.status(400).json({ success: false, error: bodyParsed.error });
+  try {
+    const result = await startMfaEnrollment(auth.email);
+    if (result.status === 'already_enabled') {
+      return res.status(409).json({ success: false, error: 'MFA is already enabled' });
+    }
+    await recordAuditEvent({
+      eventType: 'auth.mfa.enrollment.started',
+      action: 'mfa.enroll',
+      result: 'SUCCESS',
+      req,
+      actor: auth.email,
+      sessionJti: auth.jti,
+      metadata: { method: 'totp', expiresInSeconds: result.expiresInSeconds },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      otpauthUrl: result.otpauthUrl,
+      qrCodeDataUrl: result.qrCodeDataUrl,
+      expiresInSeconds: result.expiresInSeconds,
+    });
+  } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
+    console.error('MFA enrollment start failed:', error);
+    return res.status(500).json({ success: false, error: 'Unable to start MFA enrollment' });
+  }
+});
+
+app.post('/api/auth/mfa/enroll/confirm', requireAuth, requireAdmin, mfaManageRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const auth = (req as AuthRequest).auth;
+  if (!auth) return res.status(401).json({ success: false, error: 'Authentication required' });
+  const parsed = parseWith(mfaEnrollConfirmBodySchema, req.body ?? {});
+  if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+  try {
+    const result = await confirmMfaEnrollment(auth.email, parsed.data.code);
+    if (result.status === 'not_pending') {
+      return res.status(400).json({ success: false, error: 'MFA enrollment is not pending' });
+    }
+    if (result.status === 'invalid' || result.status === 'locked') {
+      await recordAuditEvent({
+        eventType: 'auth.mfa.verify.failed',
+        action: 'mfa.enroll.confirm',
+        result: 'FAILURE',
+        req,
+        actor: auth.email,
+        sessionJti: auth.jti,
+        metadata: { reason: result.status === 'locked' ? 'attempt_limit' : 'invalid_code' },
+      });
+      if (result.status === 'locked') {
+        await recordAuditEvent({
+          eventType: 'auth.mfa.locked',
+          action: 'mfa.enroll.confirm',
+          result: 'FAILURE',
+          req,
+          actor: auth.email,
+          sessionJti: auth.jti,
+          metadata: { reason: 'attempt_limit' },
+        });
+        return res.status(429).json({ success: false, error: 'Too many verification attempts. Start enrollment again.' });
+      }
+      return res.status(400).json({ success: false, error: 'Invalid verification code' });
+    }
+    const oldFamilyId = auth.fid;
+    if (oldFamilyId) await revokeRefreshFamilyById(oldFamilyId);
+    closeAllFrontendWebSocketClients();
+    const session = await createSessionForEmail(auth.email, res, {
+      mfaVerified: true,
+      mfaEpoch: result.mfaEpoch,
+    });
+    await recordAuditEvent({
+      eventType: 'auth.mfa.enrollment.confirmed',
+      action: 'mfa.enroll.confirm',
+      result: 'SUCCESS',
+      req,
+      actor: auth.email,
+      sessionJti: session.access.jti,
+      metadata: { recoveryRemaining: result.recoveryCodes.length, mfaEpoch: result.mfaEpoch },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      token: session.access.token,
+      expiresInSeconds: session.access.expiresInSeconds,
+      expiresAt: session.access.expiresAt,
+      user: { email: auth.email },
+      mfaEnabled: true,
+      recoveryCodes: result.recoveryCodes,
+    });
+  } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
+    console.error('MFA enrollment confirm failed:', error);
+    return res.status(500).json({ success: false, error: 'Unable to confirm MFA enrollment' });
+  }
+});
+
+app.post('/api/auth/mfa/disable', requireAuth, requireAdmin, mfaManageRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const auth = (req as AuthRequest).auth;
+  if (!auth) return res.status(401).json({ success: false, error: 'Authentication required' });
+  const parsed = parseWith(mfaDisableBodySchema, req.body ?? {});
+  if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+  try {
+    const status = await getMfaStatus(auth.email);
+    if (!status.enabled) {
+      return res.status(400).json({ success: false, error: 'MFA is not enabled' });
+    }
+    const passwordOk = await verifyCredentials(auth.email, parsed.data.password);
+    if (!passwordOk) {
+      await recordAuditEvent({
+        eventType: 'auth.mfa.verify.failed',
+        action: 'mfa.disable',
+        result: 'FAILURE',
+        req,
+        actor: auth.email,
+        sessionJti: auth.jti,
+        metadata: { reason: 'invalid_password' },
+      });
+      return res.status(401).json({ success: false, error: 'Invalid password or verification code' });
+    }
+    // The verification code is checked (and consumed) only after the password
+    // succeeds, so a wrong-password attempt never burns a TOTP step or a
+    // single-use recovery code.
+    const codeResult = await verifyMfaForDisable(auth.email, parsed.data.code);
+    if (codeResult.status !== 'ok') {
+      if (codeResult.status === 'not_enabled') {
+        return res.status(400).json({ success: false, error: 'MFA is not enabled' });
+      }
+      await recordAuditEvent({
+        eventType: 'auth.mfa.verify.failed',
+        action: 'mfa.disable',
+        result: 'FAILURE',
+        req,
+        actor: auth.email,
+        sessionJti: auth.jti,
+        metadata: { reason: 'invalid_code' },
+      });
+      return res.status(401).json({ success: false, error: 'Invalid password or verification code' });
+    }
+    const oldFamilyId = auth.fid;
+    const mfaEpoch = await disableMfaForEmail(auth.email);
+    if (oldFamilyId) await revokeRefreshFamilyById(oldFamilyId);
+    closeAllFrontendWebSocketClients();
+    const session = await createSessionForEmail(auth.email, res, {
+      mfaVerified: false,
+      mfaEpoch,
+    });
+    await recordAuditEvent({
+      eventType: 'auth.mfa.disabled',
+      action: 'mfa.disable',
+      result: 'SUCCESS',
+      req,
+      actor: auth.email,
+      sessionJti: session.access.jti,
+      metadata: { method: codeResult.method, sessionsInvalidated: true },
+    });
+    if (codeResult.method === 'recovery_code') {
+      await recordAuditEvent({
+        eventType: 'auth.mfa.recovery.used',
+        action: 'mfa.recovery',
+        result: 'SUCCESS',
+        req,
+        actor: auth.email,
+        sessionJti: session.access.jti,
+        metadata: { recoveryRemaining: codeResult.recoveryCodesRemaining, context: 'mfa_disable' },
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      token: session.access.token,
+      expiresInSeconds: session.access.expiresInSeconds,
+      expiresAt: session.access.expiresAt,
+      user: { email: auth.email },
+      mfaEnabled: false,
+    });
+  } catch (error) {
+    if (isSecurityStoreError(error) || error instanceof MfaUnavailableError) return next(error);
+    console.error('MFA disable failed:', error);
+    return res.status(500).json({ success: false, error: 'Unable to disable MFA' });
+  }
+});
+
+// Issue a short-lived single-use ticket for the frontend WebSocket. The JWT
+// stays in the Authorization header and is never returned in the response.
+// Tickets live in Redis hashed by SHA-256, so the raw ticket is never stored.
+app.post(
+  '/api/auth/ws-ticket',
+  requireAuth,
+  wsTicketIpRateLimiter,
+  wsTicketSessionRateLimiter,
+  async (req: Request, res: Response, next: NextFunction) => {
+    const auth = (req as AuthRequest).auth;
+    if (!auth) {
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    const queryParsed = parseWith(emptyQuerySchema, { ...req.query });
+    if (!queryParsed.ok) {
+      return res.status(400).json({ success: false, error: 'Unexpected request parameters' });
+    }
+    const bodyParsed = parseWith(emptyBodySchema, req.body);
+    if (!bodyParsed.ok) {
+      return res.status(400).json({ success: false, error: 'Unexpected request body' });
+    }
+    try {
+      const { ticket, expiresInSeconds } = await issueWsTicket(auth);
+      await recordAuditEvent({
+        eventType: 'session.ws_ticket.issued',
+        action: 'ws_ticket.issue',
+        result: 'SUCCESS',
+        req,
+        metadata: { expiresInSeconds },
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ success: true, ticket, expiresInSeconds });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
+
+// Logout: revoke the access token and refresh family, close matching WebSocket
+// clients and clear the HttpOnly refresh cookie. A valid access token is not
+// required so an expired session can still clear its server-side refresh token.
+app.post('/api/auth/logout', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const bearer = extractBearerToken(req);
+    let detail: Awaited<ReturnType<typeof verifyAccessTokenDetailed>> | null = null;
+    if (bearer) {
+      detail = await verifyAccessTokenDetailed(bearer);
+      if (detail.ok) {
+        (req as AuthRequest).auth = detail.payload;
+        await revokeToken(detail.payload.jti, detail.payload.exp);
+        closeWebSocketClientsForToken(detail.payload.jti);
+      }
+    }
+
+    let refreshFamilyId = '';
+    const refreshToken = readRefreshTokenFromRequest(req);
+    if (refreshToken) {
+      const revoked = await revokeRefreshToken(refreshToken);
+      if (revoked.revoked && revoked.familyId) refreshFamilyId = revoked.familyId;
+    } else if (detail?.ok && detail.payload.fid) {
+      const revoked = await revokeRefreshFamilyById(detail.payload.fid);
+      if (revoked.revoked) refreshFamilyId = detail.payload.fid;
+    }
+    if (refreshFamilyId) closeWebSocketClientsForFamily(refreshFamilyId);
+    clearRefreshCookie(res);
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = detail?.ok ? detail.payload.email : detail?.email;
+    await recordAuditEvent({
+      eventType: 'auth.logout.success',
+      action: 'auth.logout',
+      result: 'SUCCESS',
+      req,
+      actor,
+      metadata: { refreshSessionRevoked: Boolean(refreshFamilyId) },
+    });
+    await recordAuditEvent({
+      eventType: 'session.revoked',
+      action: 'session.revoke',
+      result: 'SUCCESS',
+      req,
+      actor,
+      metadata: { reason: 'logout' },
+    });
+    return res.json({ success: true });
+  } catch (error) {
+    return next(error);
+  }
 });
 
 // Protect every other /api route (Home Assistant, AI, automations, activity, timers)
 app.use('/api', requireAuth);
+
+// ===== Stage 4 audit API (administrator only) =====
+
+app.get('/api/security/audit/events', requireAdmin, auditApiRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = parseWith(auditEventsQuerySchema, req.query);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+  const fromMs = parsed.data.from ? parseAuditDateBound(parsed.data.from, false) : undefined;
+  const toMs = parsed.data.to ? parseAuditDateBound(parsed.data.to, true) : undefined;
+  if (fromMs === null || toMs === null) {
+    return res.status(400).json({ success: false, error: 'Invalid date range' });
+  }
+  try {
+    const result = await queryAuditEvents({
+      eventType: parsed.data.eventType,
+      severity: parsed.data.severity,
+      fromMs,
+      toMs,
+      page: parsed.data.page,
+      pageSize: parsed.data.pageSize,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      events: result.events.map(serializeAuditEvent),
+      total: result.total,
+      page: parsed.data.page,
+      pageSize: parsed.data.pageSize,
+      totalPages: Math.ceil(result.total / parsed.data.pageSize),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/security/audit/alerts', requireAdmin, auditApiRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = parseWith(auditAlertsQuerySchema, req.query);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+  const fromMs = parsed.data.from ? parseAuditDateBound(parsed.data.from, false) : undefined;
+  const toMs = parsed.data.to ? parseAuditDateBound(parsed.data.to, true) : undefined;
+  if (fromMs === null || toMs === null) {
+    return res.status(400).json({ success: false, error: 'Invalid date range' });
+  }
+  try {
+    const [result, summary] = await Promise.all([
+      queryAlerts({
+        alertType: parsed.data.alertType,
+        severity: parsed.data.severity,
+        fromMs,
+        toMs,
+        page: parsed.data.page,
+        pageSize: parsed.data.pageSize,
+      }),
+      summarizeAlerts(fromMs, toMs),
+    ]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      alerts: result.alerts.map(serializeAlert),
+      summary,
+      total: result.total,
+      page: parsed.data.page,
+      pageSize: parsed.data.pageSize,
+      totalPages: Math.ceil(result.total / parsed.data.pageSize),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/security/audit/alerts/summary', requireAdmin, auditApiRateLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = parseWith(auditAlertSummaryQuerySchema, req.query);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+  const fromMs = parsed.data.from ? parseAuditDateBound(parsed.data.from, false) : undefined;
+  const toMs = parsed.data.to ? parseAuditDateBound(parsed.data.to, true) : undefined;
+  if (fromMs === null || toMs === null) {
+    return res.status(400).json({ success: false, error: 'Invalid date range' });
+  }
+  try {
+    const summary = await summarizeAlerts(fromMs, toMs);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, summary });
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Home Assistant configuration
 const HA_BASE_URL = process.env.HA_BASE_URL || 'http://localhost:8123';
@@ -291,6 +1227,53 @@ const requireHaConfig = (req: Request, res: Response, next: NextFunction) => {
   next();
 };
 
+// Light toggle requests are restricted to Home Assistant light entities.
+// Object IDs are lowercase slugs, so other domains (switch, sensor, automation,
+// script, ...) and malformed identifiers are rejected before any HA request.
+const LIGHT_ENTITY_PATTERN = /^light\.[a-z0-9_]+$/;
+
+// Optional explicit allowlist (comma-separated light.* ids). When unset, every
+// syntactically valid light entity is allowed.
+const ALLOWED_LIGHT_ENTITIES = new Set(
+  (process.env.ALLOWED_LIGHT_ENTITIES || '')
+    .split(',')
+    .map((entityId) => entityId.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+function isAllowedLightEntity(entityId: string): boolean {
+  if (!LIGHT_ENTITY_PATTERN.test(entityId)) return false;
+  if (ALLOWED_LIGHT_ENTITIES.size === 0) return true;
+  return ALLOWED_LIGHT_ENTITIES.has(entityId);
+}
+
+// Log the full error server-side and return a generic message to the client so
+// internal URLs, upstream bodies, and configuration details never leak.
+function sendServerError(res: Response, context: string, error: unknown): void {
+  console.error(`${context}:`, error);
+  res.status(500).json({ success: false, error: 'Unable to complete the request' });
+}
+
+// Entity domains the UI actually consumes (rooms list, automation pickers).
+// Everything else (automation, sun, person, ...) stays server-side.
+const ENTITY_PROJECTION_DOMAINS = new Set(['light', 'switch', 'sensor', 'binary_sensor', 'scene']);
+
+function projectEntityForUi(entity: any): {
+  entity_id: string;
+  state: string;
+  attributes: { friendly_name: string; room: string };
+} {
+  const entityId = typeof entity?.entity_id === 'string' ? entity.entity_id : '';
+  return {
+    entity_id: entityId,
+    state: typeof entity?.state === 'string' ? entity.state : 'unknown',
+    attributes: {
+      friendly_name: entity?.attributes?.friendly_name || entityId,
+      room: typeof entity?.attributes?.room === 'string' ? entity.attributes.room : '',
+    },
+  };
+}
+
 // Activity events are persisted to data/activity.json (see activityStore.ts)
 
 // Timer configuration storage
@@ -308,15 +1291,45 @@ const lightTimers: LightTimer[] = [];
 
 // Connected frontend WebSocket clients
 const frontendClients: Set<WebSocket> = new Set();
-// Token id (jti) for each authenticated frontend WebSocket client
+// Token id (jti) and token family id for each authenticated WebSocket client
 const wsTokenJtis = new Map<WebSocket, string>();
+const wsTokenFids = new Map<WebSocket, string>();
 
 function closeWebSocketClientsForToken(jti?: string): void {
   if (!jti) return;
   for (const [socket, socketJti] of wsTokenJtis) {
     if (socketJti !== jti) continue;
     wsTokenJtis.delete(socket);
+    wsTokenFids.delete(socket);
     frontendClients.delete(socket);
+    try {
+      socket.close(4401, 'Session ended');
+    } catch {
+      // The socket may already be closed
+    }
+  }
+}
+
+function closeWebSocketClientsForFamily(familyId?: string): void {
+  if (!familyId) return;
+  for (const [socket, socketFid] of wsTokenFids) {
+    if (socketFid !== familyId) continue;
+    wsTokenFids.delete(socket);
+    wsTokenJtis.delete(socket);
+    frontendClients.delete(socket);
+    try {
+      socket.close(4401, 'Session ended');
+    } catch {
+      // The socket may already be closed
+    }
+  }
+}
+
+function closeAllFrontendWebSocketClients(): void {
+  for (const socket of [...frontendClients]) {
+    frontendClients.delete(socket);
+    wsTokenJtis.delete(socket);
+    wsTokenFids.delete(socket);
     try {
       socket.close(4401, 'Session ended');
     } catch {
@@ -750,7 +1763,7 @@ async function evaluateAutomationTriggers(
 
 async function runAutomation(
   rule: Automation,
-  options: { manual?: boolean; triggerLabel?: string } = {},
+  options: { manual?: boolean; triggerLabel?: string; req?: Request } = {},
 ): Promise<'success' | 'failed' | 'skipped'> {
   const manual = Boolean(options.manual);
   if (!manual && !rule.enabled) return 'skipped';
@@ -831,18 +1844,20 @@ async function runAutomation(
       }
     } catch (error: any) {
       failedActions += 1;
+      console.error('Automation action failed:', error);
       logAutomationEvent(
         rule.id,
         rule.name,
         'action_failed',
         'failed',
-        `Could not run action: ${error.message || 'unknown error'}`,
+        'Could not run action',
       );
     }
   }
 
+  const finalResult = failedActions > 0 ? 'failed' : 'success';
   rule.lastExecuted = new Date().toISOString();
-  rule.lastResult = failedActions > 0 ? 'failed' : 'success';
+  rule.lastResult = finalResult;
   const runs = (executionTimes.get(rule.id) || []).filter((time) => Date.now() - time < 60_000);
   runs.push(Date.now());
   executionTimes.set(rule.id, runs);
@@ -856,7 +1871,21 @@ async function runAutomation(
     timestamp: rule.lastExecuted,
   });
 
-  return failedActions > 0 ? 'failed' : 'success';
+  await recordAuditEvent({
+    eventType: finalResult === 'success' ? 'automation.execution.success' : 'automation.execution.failure',
+    action: 'automation.execute',
+    result: finalResult === 'success' ? 'SUCCESS' : 'FAILURE',
+    req: options.req,
+    resourceId: rule.id,
+    metadata: {
+      name: rule.name,
+      manual,
+      failedActions,
+      actionCount: rule.actions.length,
+    },
+  });
+
+  return finalResult;
 }
 
 async function evaluateConditions(conditions: AutomationCondition[]): Promise<string | null> {
@@ -866,7 +1895,8 @@ async function evaluateConditions(conditions: AutomationCondition[]): Promise<st
   try {
     states = await getAllStates(true);
   } catch (error: any) {
-    return `Could not read Home Assistant states: ${error.message || 'unknown error'}`;
+    console.error('Could not read Home Assistant states:', error);
+    return 'Could not read Home Assistant states';
   }
   const findState = (entityId: string) => states.find((state) => state.entity_id === entityId);
   const now = new Date();
@@ -1055,12 +2085,13 @@ async function runSchedule(schedule: Schedule): Promise<void> {
       `${schedule.lightName} turned ${schedule.action.toUpperCase()}`,
     );
   } catch (error: any) {
+    console.error('Could not run schedule:', error);
     logAutomationEvent(
       historyId,
       `Schedule: ${schedule.name}`,
       'action_failed',
       'failed',
-      `Could not run schedule: ${error.message || 'unknown error'}`,
+      'Could not run schedule',
     );
   }
 }
@@ -1235,10 +2266,18 @@ app.post('/api/ha/reconnect', async (_req: Request, res: Response) => {
 app.get('/api/ha/entities', requireHaConfig, async (_req: Request, res: Response) => {
   try {
     const entities = await fetchFromHA('/api/states');
-    res.json({ success: true, entities, count: entities.length });
+    // Only expose the safe fields the UI needs and only for domains the UI
+    // consumes; other entity types stay server-side.
+    const projected = entities
+      .filter((entity: any) => {
+        const entityId = typeof entity?.entity_id === 'string' ? entity.entity_id : '';
+        const domain = entityId.split('.')[0] || '';
+        return ENTITY_PROJECTION_DOMAINS.has(domain);
+      })
+      .map(projectEntityForUi);
+    res.json({ success: true, entities: projected, count: projected.length });
   } catch (error: any) {
-    console.error('Error fetching HA entities:', error);
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error fetching HA entities', error);
   }
 });
 
@@ -1267,8 +2306,7 @@ app.get('/api/ha/lights', requireHaConfig, async (req: Request, res: Response) =
 
     res.json({ success: true, lights: formattedLights });
   } catch (error: any) {
-    console.error('Error fetching lights:', error);
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error fetching lights', error);
   }
 });
 
@@ -1293,22 +2331,56 @@ app.get('/api/ha/motion-sensors', requireHaConfig, async (req: Request, res: Res
 
     res.json({ success: true, sensors: formattedSensors });
   } catch (error: any) {
-    console.error('Error fetching motion sensors:', error);
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error fetching motion sensors', error);
   }
 });
 
 // Toggle a light via HA API
-app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, async (req: Request, res: Response) => {
+app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimiter, async (req: Request, res: Response) => {
+  const rawEntityId = typeof req.params.entity_id === 'string' ? req.params.entity_id : '';
   try {
-    const rawEntityId = req.params.entity_id as string;
-    // Accept both "light.living_room" and "living_room"
-    const entity_id = rawEntityId.includes('.') ? rawEntityId : `light.${rawEntityId}`;
+    const paramsParsed = parseWith(lightEntityParamsSchema, req.params);
+    if (!paramsParsed.ok) {
+      await recordAuditEvent({
+        eventType: 'device.light.invalid_entity',
+        action: 'light.toggle',
+        result: 'FAILURE',
+        req,
+        metadata: { reason: 'invalid_entity_format', entityId: rawEntityId },
+      });
+      res.locals.auditInvalidRecorded = true;
+      return res.status(400).json({ success: false, error: 'Invalid light entity id' });
+    }
+    const bodyParsed = parseWith(lightControlBodySchema, req.body);
+    if (!bodyParsed.ok) {
+      return res.status(400).json({ success: false, error: bodyParsed.error });
+    }
+    const entity_id = paramsParsed.data.entity_id;
+    if (!isAllowedLightEntity(entity_id)) {
+      await recordAuditEvent({
+        eventType: 'device.light.unauthorized',
+        action: 'light.toggle',
+        result: 'FAILURE',
+        req,
+        resourceId: entity_id,
+        metadata: { reason: 'entity_not_allowlisted' },
+      });
+      res.locals.auditInvalidRecorded = true;
+      return res.status(400).json({ success: false, error: 'Invalid light entity id' });
+    }
 
     // Get current state first
     const stateData = await fetchFromHA(`/api/states/${entity_id}`);
     const currentState = stateData.state;
     if (currentState === 'unavailable' || currentState === 'unknown') {
+      await recordAuditEvent({
+        eventType: 'device.light.control_failed',
+        action: 'light.toggle',
+        result: 'FAILURE',
+        req,
+        resourceId: entity_id,
+        metadata: { reason: 'entity_unavailable', currentState },
+      });
       return res.status(409).json({ success: false, error: `${entity_id} is unavailable` });
     }
     const newState = currentState === 'on' ? 'off' : 'on';
@@ -1338,10 +2410,25 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, async (req: Reques
       );
     }
 
+    await recordAuditEvent({
+      eventType: newState === 'on' ? 'device.light.on' : 'device.light.off',
+      action: 'light.toggle',
+      result: 'SUCCESS',
+      req,
+      resourceId: entity_id,
+      metadata: { previousState: currentState, newState },
+    });
     res.json({ success: true, entity_id, newState });
   } catch (error: any) {
-    console.error('Error toggling light:', error);
-    res.status(500).json({ success: false, error: error.message });
+    await recordAuditEvent({
+      eventType: 'device.light.control_failed',
+      action: 'light.toggle',
+      result: 'FAILURE',
+      req,
+      resourceId: rawEntityId,
+      metadata: { reason: 'home_assistant_request_failed' },
+    });
+    sendServerError(res, 'Error toggling light', error);
   }
 });
 
@@ -1394,8 +2481,7 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
       },
     });
   } catch (error: any) {
-    console.error('Error fetching summary:', error);
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error fetching summary', error);
   }
 });
 
@@ -1416,36 +2502,36 @@ app.get('/api/ha/automations', requireHaConfig, async (_req: Request, res: Respo
 
     res.json({ success: true, automations, count: automations.length, lastSync });
   } catch (error: any) {
-    console.error('Error fetching automations:', error);
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error fetching automations', error);
   }
 });
 
 // Get activity events
 app.get('/api/activity', (req: Request, res: Response) => {
+  const parsed = parseWith(activityQuerySchema, req.query);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
   let events = listActivities();
 
-  const type = typeof req.query.type === 'string' ? req.query.type : '';
+  const type = parsed.data.type;
   if (type) {
     events = events.filter((event) => event.type === type);
   }
 
-  const requestedLimit = Number(req.query.limit);
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.min(2000, Math.max(1, requestedLimit))
-    : 2000;
+  const limit = parsed.data.limit;
 
   res.json({ success: true, events: events.slice(0, limit), count: events.length });
 });
 
 // Clear activity history
-app.delete('/api/activity', async (_req: Request, res: Response) => {
+app.delete('/api/activity', sensitiveRateLimiter, async (_req: Request, res: Response) => {
   try {
     await clearActivities();
     broadcast({ type: 'activity_cleared' });
     res.json({ success: true });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error clearing activity', error);
   }
 });
 
@@ -1455,25 +2541,20 @@ app.get('/api/timers', (req: Request, res: Response) => {
 });
 
 // Add/update light timer
-app.post('/api/timers', (req: Request, res: Response) => {
+app.post('/api/timers', sensitiveRateLimiter, (req: Request, res: Response) => {
   try {
-    const { id, lightId, lightName, room, delayMinutes, isEnabled } = req.body;
-
-    if (typeof lightId !== 'string' || !lightId.trim() || typeof lightName !== 'string' || !lightName.trim()) {
-      return res.status(400).json({ error: 'lightId and lightName are required' });
+    const parsed = parseWith(timerBodySchema, req.body ?? {});
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error });
     }
-
-    const delay = Number(delayMinutes);
-    if (!Number.isFinite(delay) || delay < 1 || delay > 1440) {
-      return res.status(400).json({ error: 'delayMinutes must be between 1 and 1440' });
-    }
+    const { id, lightId, lightName, room, delayMinutes, isEnabled } = parsed.data;
 
     const timer: LightTimer = {
-      id: typeof id === 'string' && id ? id : `timer_${Date.now()}`,
+      id: id || `timer_${Date.now()}`,
       lightId,
       lightName,
-      room: typeof room === 'string' ? room : '',
-      delayMinutes: delay,
+      room: room ?? '',
+      delayMinutes,
       isEnabled: isEnabled !== false,
     };
 
@@ -1486,13 +2567,17 @@ app.post('/api/timers', (req: Request, res: Response) => {
 
     res.json({ success: true, timer });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error saving timer', error);
   }
 });
 
 // Delete light timer
-app.delete('/api/timers/:id', (req: Request, res: Response) => {
-  const index = lightTimers.findIndex((t) => t.id === req.params.id);
+app.delete('/api/timers/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+  const parsed = parseWith(idParamsSchema, req.params);
+  if (!parsed.ok) {
+    return res.status(400).json({ error: 'Invalid id' });
+  }
+  const index = lightTimers.findIndex((t) => t.id === parsed.data.id);
   if (index < 0) {
     return res.status(404).json({ error: 'Timer not found' });
   }
@@ -1780,26 +2865,44 @@ app.get('/api/automations', (_req: Request, res: Response) => {
 });
 
 // Create or update an automation
-app.post('/api/automations', (req: Request, res: Response) => {
+app.post('/api/automations', sensitiveRateLimiter, async (req: Request, res: Response) => {
   try {
-    const { automation, error } = normalizeAutomationInput(req.body);
+    const parsed = parseWith(automationBodySchema, req.body ?? {});
+    if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+    const { automation, error } = normalizeAutomationInput(parsed.data);
     if (!automation) return res.status(400).json({ success: false, error });
 
+    const existingAutomation = findAutomation(automation.id);
     upsertAutomation(automation);
     broadcast({ type: 'automation_updated', automation: automationPayload(automation) });
+    await recordAuditEvent({
+      eventType: existingAutomation ? 'automation.updated' : 'automation.created',
+      action: existingAutomation ? 'automation.update' : 'automation.create',
+      result: 'SUCCESS',
+      req,
+      resourceId: automation.id,
+      metadata: {
+        name: automation.name,
+        enabled: automation.enabled,
+        triggerType: automation.trigger.type,
+        actionCount: automation.actions.length,
+      },
+    });
     res.json({ success: true, rule: automationPayload(automation), automation });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error saving automation', error);
   }
 });
 
 // Execution history (filters: automationId, event, result, search, limit)
 app.get('/api/automations/history', (req: Request, res: Response) => {
+  const parsed = parseWith(historyQuerySchema, req.query);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
+  }
+  const { automationId, event, result, limit } = parsed.data;
+  const search = parsed.data.search.toLowerCase();
   let entries = getHistory();
-  const automationId = asTrimmedString(req.query.automationId);
-  const event = asTrimmedString(req.query.event);
-  const result = asTrimmedString(req.query.result);
-  const search = asTrimmedString(req.query.search).toLowerCase();
 
   if (automationId) entries = entries.filter((entry) => entry.automationId === automationId);
   if (event) entries = entries.filter((entry) => entry.event === event);
@@ -1812,15 +2915,10 @@ app.get('/api/automations/history', (req: Request, res: Response) => {
     );
   }
 
-  const requestedLimit = Number(req.query.limit);
-  const limit = Number.isFinite(requestedLimit)
-    ? Math.min(2000, Math.max(1, requestedLimit))
-    : 500;
-
   res.json({ success: true, entries: entries.slice(0, limit), count: entries.length });
 });
 
-app.delete('/api/automations/history', (_req: Request, res: Response) => {
+app.delete('/api/automations/history', sensitiveRateLimiter, (_req: Request, res: Response) => {
   clearHistory();
   broadcast({ type: 'automation_history_cleared' });
   res.json({ success: true });
@@ -1831,15 +2929,13 @@ app.get('/api/automations/overrides', (_req: Request, res: Response) => {
   res.json({ success: true, overrides: pruneOverrides() });
 });
 
-app.post('/api/automations/overrides', (req: Request, res: Response) => {
+app.post('/api/automations/overrides', sensitiveRateLimiter, (req: Request, res: Response) => {
   try {
-    const entityId = asTrimmedString(req.body?.entityId);
-    if (!entityId.includes('.')) return res.status(400).json({ success: false, error: 'entityId is required' });
-
-    const minutes = Number(req.body?.minutes ?? OVERRIDE_MINUTES);
-    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) {
-      return res.status(400).json({ success: false, error: 'Override minutes must be between 1 and 1440' });
+    const parsed = parseWith(overrideBodySchema, req.body ?? {});
+    if (!parsed.ok) {
+      return res.status(400).json({ success: false, error: parsed.error });
     }
+    const { entityId, entityName, minutes } = parsed.data;
 
     const automationIds = getAutomations()
       .filter((rule) => rule.actions.some((action) => action.entityId === entityId))
@@ -1850,19 +2946,23 @@ app.post('/api/automations/overrides', (req: Request, res: Response) => {
 
     const override = addOverride({
       entityId,
-      entityName: asTrimmedString(req.body?.entityName) || entityId,
+      entityName: entityName || entityId,
       automationIds,
       minutes,
     });
     broadcast({ type: 'automation_overrides', overrides: getOverrides() });
     res.json({ success: true, override });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error creating override', error);
   }
 });
 
-app.delete('/api/automations/overrides/:id', (req: Request, res: Response) => {
-  if (!removeOverride(String(req.params.id))) {
+app.delete('/api/automations/overrides/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+  const parsed = parseWith(idParamsSchema, req.params);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  if (!removeOverride(parsed.data.id)) {
     return res.status(404).json({ success: false, error: 'Override not found' });
   }
   broadcast({ type: 'automation_overrides', overrides: getOverrides() });
@@ -1870,11 +2970,19 @@ app.delete('/api/automations/overrides/:id', (req: Request, res: Response) => {
 });
 
 // Enable or disable an automation
-app.post('/api/automations/:id/enable', (req: Request, res: Response) => {
-  const rule = findAutomation(String(req.params.id));
+app.post('/api/automations/:id/enable', sensitiveRateLimiter, async (req: Request, res: Response) => {
+  const paramsParsed = parseWith(idParamsSchema, req.params);
+  if (!paramsParsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  const bodyParsed = parseWith(enableBodySchema, req.body ?? {});
+  if (!bodyParsed.ok) {
+    return res.status(400).json({ success: false, error: bodyParsed.error });
+  }
+  const rule = findAutomation(paramsParsed.data.id);
   if (!rule) return res.status(404).json({ success: false, error: 'Automation not found' });
 
-  rule.enabled = Boolean(req.body?.enabled);
+  rule.enabled = bodyParsed.data.enabled;
   upsertAutomation(rule);
   logAutomationEvent(
     rule.id,
@@ -1884,28 +2992,54 @@ app.post('/api/automations/:id/enable', (req: Request, res: Response) => {
     rule.enabled ? 'Automation enabled' : 'Automation disabled',
   );
   broadcast({ type: 'automation_updated', automation: automationPayload(rule) });
+  await recordAuditEvent({
+    eventType: rule.enabled ? 'automation.enabled' : 'automation.disabled',
+    action: rule.enabled ? 'automation.enable' : 'automation.disable',
+    result: 'SUCCESS',
+    req,
+    resourceId: rule.id,
+    metadata: { name: rule.name, enabled: rule.enabled },
+  });
   res.json({ success: true, automation: automationPayload(rule) });
 });
 
 // Run an automation manually
-app.post('/api/automations/:id/run', async (req: Request, res: Response) => {
-  const rule = findAutomation(String(req.params.id));
+app.post('/api/automations/:id/run', sensitiveRateLimiter, async (req: Request, res: Response) => {
+  const paramsParsed = parseWith(idParamsSchema, req.params);
+  if (!paramsParsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  const rule = findAutomation(paramsParsed.data.id);
   if (!rule) return res.status(404).json({ success: false, error: 'Automation not found' });
 
   const result = await runAutomation(rule, {
     manual: true,
     triggerLabel: 'Manual run from NEXA',
+    req,
   });
   res.json({ success: true, result, automation: automationPayload(rule) });
 });
 
 // Delete an automation (custom automations only)
-app.delete('/api/automations/:id', (req: Request, res: Response) => {
-  const id = String(req.params.id);
+app.delete('/api/automations/:id', sensitiveRateLimiter, async (req: Request, res: Response) => {
+  const paramsParsed = parseWith(idParamsSchema, req.params);
+  if (!paramsParsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  const id = paramsParsed.data.id;
+  const existingAutomation = findAutomation(id);
   if (!removeAutomation(id)) {
     return res.status(404).json({ success: false, error: 'Automation not found' });
   }
   broadcast({ type: 'automation_updated', deletedId: id });
+  await recordAuditEvent({
+    eventType: 'automation.deleted',
+    action: 'automation.delete',
+    result: 'SUCCESS',
+    req,
+    resourceId: id,
+    metadata: { name: existingAutomation?.name || '' },
+  });
   res.json({ success: true });
 });
 
@@ -1920,31 +3054,45 @@ app.get('/api/schedules', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/schedules', (req: Request, res: Response) => {
+app.post('/api/schedules', sensitiveRateLimiter, (req: Request, res: Response) => {
   try {
-    const { schedule, error } = normalizeScheduleInput(req.body);
+    const parsed = parseWith(scheduleBodySchema, req.body ?? {});
+    if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+    const { schedule, error } = normalizeScheduleInput(parsed.data);
     if (!schedule) return res.status(400).json({ success: false, error });
 
     upsertSchedule(schedule);
     broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
     res.json({ success: true, schedule: schedulePayload(schedule) });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error saving schedule', error);
   }
 });
 
-app.post('/api/schedules/:id/enable', (req: Request, res: Response) => {
-  const schedule = findSchedule(String(req.params.id));
+app.post('/api/schedules/:id/enable', sensitiveRateLimiter, (req: Request, res: Response) => {
+  const paramsParsed = parseWith(idParamsSchema, req.params);
+  if (!paramsParsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  const bodyParsed = parseWith(enableBodySchema, req.body ?? {});
+  if (!bodyParsed.ok) {
+    return res.status(400).json({ success: false, error: bodyParsed.error });
+  }
+  const schedule = findSchedule(paramsParsed.data.id);
   if (!schedule) return res.status(404).json({ success: false, error: 'Schedule not found' });
 
-  schedule.enabled = Boolean(req.body?.enabled);
+  schedule.enabled = bodyParsed.data.enabled;
   upsertSchedule(schedule);
   broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
   res.json({ success: true, schedule: schedulePayload(schedule) });
 });
 
-app.delete('/api/schedules/:id', (req: Request, res: Response) => {
-  if (!removeSchedule(String(req.params.id))) {
+app.delete('/api/schedules/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+  const paramsParsed = parseWith(idParamsSchema, req.params);
+  if (!paramsParsed.ok) {
+    return res.status(400).json({ success: false, error: 'Invalid id' });
+  }
+  if (!removeSchedule(paramsParsed.data.id)) {
     return res.status(404).json({ success: false, error: 'Schedule not found' });
   }
   broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
@@ -1976,7 +3124,7 @@ app.get('/api/ha/test-connection', requireHaConfig, async (req: Request, res: Re
 
     res.json({ success: true, ...result });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error testing Home Assistant connection', error);
   }
 });
 
@@ -1998,15 +3146,6 @@ const ALLOWED_ACTIONS = ['on', 'off', 'toggle', 'set_brightness'];
 
 function makeProposalToken(): string {
   return `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function clientIp(req: Request): string {
-  return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
-function rateLimited(req: Request, route: string, limit: number): boolean {
-  const result = checkRateLimit(`${clientIp(req)}:${route}`, limit);
-  return !result.ok;
 }
 
 async function buildHomeSnapshot() {
@@ -2126,7 +3265,8 @@ async function executeLightActions(actions: AiProposalAction[]) {
               : 'toggled';
       results.push({ entityId: action.entityId, name: action.entityName, ok: true, message: label });
     } catch (error: any) {
-      results.push({ entityId: action.entityId, name: action.entityName, ok: false, message: error.message || 'Action failed' });
+      console.error('Light action failed:', error);
+      results.push({ entityId: action.entityId, name: action.entityName, ok: false, message: 'Action failed' });
     }
   }
 
@@ -2247,26 +3387,14 @@ app.get('/api/ai/config', (_req: Request, res: Response) => {
   res.json({ success: true, ...settings });
 });
 
-app.post('/api/ai/chat', async (req: Request, res: Response) => {
-  if (rateLimited(req, 'ai-chat', 20)) {
-    return res.status(429).json({ success: false, error: 'Too many AI requests. Wait a minute and try again.' });
+app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) => {
+  const parsed = parseWith(aiChatBodySchema, req.body ?? {});
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
   }
-
-  const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : null;
-  if (!rawMessages || rawMessages.length === 0 || rawMessages.length > 30) {
-    return res.status(400).json({ success: false, error: 'messages must contain 1 to 30 messages' });
-  }
-
-  const messages: ChatMessage[] = [];
-  for (const message of rawMessages) {
-    if (!message || !['user', 'assistant'].includes(message.role)) {
-      return res.status(400).json({ success: false, error: 'Only user and assistant messages are allowed' });
-    }
-    if (typeof message.content !== 'string' || !message.content.trim() || message.content.length > 2000) {
-      return res.status(400).json({ success: false, error: 'Each message must have text up to 2000 characters' });
-    }
-    messages.push({ role: message.role, content: message.content.trim() } as ChatMessage);
-  }
+  const messages: ChatMessage[] = parsed.data.messages.map(
+    (message) => ({ role: message.role, content: message.content }) as ChatMessage,
+  );
 
   if (!getAiSettings().configured) {
     return res.status(503).json({
@@ -2323,7 +3451,8 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
             const args = call.function?.arguments ? JSON.parse(call.function.arguments) : {};
             result = await runAiTool(call.function?.name || '', args, proposals);
           } catch (error: any) {
-            result = `ERROR: ${error.message || 'tool failed'}`;
+            console.error('AI tool failed:', error);
+            result = 'ERROR: tool failed';
           }
           conversation.push({ role: 'tool', tool_call_id: call.id, content: result });
         }
@@ -2359,17 +3488,21 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
   } catch (error: any) {
     const status = error instanceof AiError ? error.status : 500;
     console.error('AI chat error:', error?.message || error);
-    res.status(status).json({ success: false, configured: true, error: error.message || 'AI request failed' });
+    res.status(status).json({
+      success: false,
+      configured: true,
+      error: error instanceof AiError ? error.message : 'AI request failed',
+    });
   }
 });
 
-app.post('/api/ai/actions/execute', async (req: Request, res: Response) => {
-  if (rateLimited(req, 'ai-execute', 30)) {
-    return res.status(429).json({ success: false, error: 'Too many action requests. Wait a minute.' });
+app.post('/api/ai/actions/execute', aiExecuteRateLimiter, async (req: Request, res: Response) => {
+  const parsed = parseWith(aiExecuteBodySchema, req.body ?? {});
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
   }
-
-  const token = typeof req.body?.token === 'string' ? req.body.token : '';
-  const pending = token ? pendingProposals.get(token) : undefined;
+  const token = parsed.data.token;
+  const pending = pendingProposals.get(token);
   if (!pending || pending.expiresAt < Date.now()) {
     return res.status(400).json({ success: false, error: 'This confirmation expired or is unknown. Ask again.' });
   }
@@ -2387,15 +3520,12 @@ function extractJson(text: string): any {
   return JSON.parse(trimmed.slice(start, end + 1));
 }
 
-app.post('/api/ai/automation', async (req: Request, res: Response) => {
-  if (rateLimited(req, 'ai-automation', 8)) {
-    return res.status(429).json({ success: false, error: 'Too many generation requests. Wait a minute.' });
+app.post('/api/ai/automation', aiAutomationRateLimiter, async (req: Request, res: Response) => {
+  const parsed = parseWith(aiAutomationBodySchema, req.body ?? {});
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: parsed.error });
   }
-
-  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-  if (description.length < 8 || description.length > 500) {
-    return res.status(400).json({ success: false, error: 'Describe the automation in 8 to 500 characters' });
-  }
+  const description = parsed.data.description;
   if (!getAiSettings().configured) {
     return res.status(503).json({ success: false, configured: false, error: 'AI provider is not configured.' });
   }
@@ -2475,7 +3605,10 @@ app.post('/api/ai/automation', async (req: Request, res: Response) => {
   } catch (error: any) {
     const status = error instanceof AiError ? error.status : 500;
     console.error('AI automation generation error:', error?.message || error);
-    res.status(status).json({ success: false, error: error.message || 'Generation failed' });
+    res.status(status).json({
+      success: false,
+      error: error instanceof AiError ? error.message : 'Generation failed',
+    });
   }
 });
 
@@ -2497,7 +3630,7 @@ app.get('/api/ai/insights', async (_req: Request, res: Response) => {
     const data = await collectInsights();
     res.json({ success: true, ...data, source: 'measured' });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error collecting insights', error);
   }
 });
 
@@ -2506,13 +3639,14 @@ app.get('/api/ai/suggestions', async (_req: Request, res: Response) => {
     const data = await collectInsights();
     res.json({ success: true, suggestions: data.suggestions, source: 'measured' });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    sendServerError(res, 'Error collecting suggestions', error);
   }
 });
 
-app.post('/api/ai/insights/observation', async (req: Request, res: Response) => {
-  if (rateLimited(req, 'ai-observation', 5)) {
-    return res.status(429).json({ success: false, error: 'Too many AI observations. Wait a minute.' });
+app.post('/api/ai/insights/observation', aiObservationRateLimiter, async (req: Request, res: Response) => {
+  const parsed = parseWith(emptyBodySchema, req.body);
+  if (!parsed.ok) {
+    return res.status(400).json({ success: false, error: 'Unexpected request body' });
   }
   if (!getAiSettings().configured) {
     return res.status(503).json({ success: false, configured: false, error: 'AI provider is not configured.' });
@@ -2550,7 +3684,11 @@ app.post('/api/ai/insights/observation', async (req: Request, res: Response) => 
     res.json({ success: true, source: 'ai', observations, model: getAiSettings().model });
   } catch (error: any) {
     const status = error instanceof AiError ? error.status : 500;
-    res.status(status).json({ success: false, error: error.message || 'Observation failed' });
+    console.error('AI observation error:', error?.message || error);
+    res.status(status).json({
+      success: false,
+      error: error instanceof AiError ? error.message : 'Observation failed',
+    });
   }
 });
 
@@ -2591,6 +3729,13 @@ function startEnergySampler(): void {
 
 // Error handling middleware
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  // Redis unavailable: authorization, tickets and rate limits fail closed.
+  if (isSecurityStoreError(err)) {
+    return res.status(503).json({ success: false, error: 'Security service unavailable' });
+  }
+  if (err instanceof MfaUnavailableError || err?.name === 'MfaUnavailableError') {
+    return res.status(503).json({ success: false, error: 'MFA service unavailable' });
+  }
   if (err?.type === 'entity.too.large' || err?.status === 413) {
     return res.status(413).json({ error: 'Request body too large' });
   }
@@ -2622,42 +3767,140 @@ const server = app.listen(PORT, () => {
 });
 
 // WebSocket server for frontend clients.
-// The browser sends its JWT as ?token=... because browser WebSockets cannot
-// set an Authorization header. The token is checked before the upgrade.
+// The browser sends a short-lived single-use ticket as ?ticket=... because
+// browser WebSockets cannot set an Authorization header. The ticket is
+// consumed before the upgrade; JWTs are never accepted in the URL.
 const wss = new WebSocketServer({
   server,
   path: '/ws',
+  // Frontend clients only send small ping/ack messages; cap frames at 64 KiB.
+  maxPayload: 64 * 1024,
   verifyClient: (info, done) => {
+    const rawReq = info.req as unknown as AuditRequestLike;
+    rawReq.requestId = getOrCreateRequestId(rawReq);
     // Browsers always send Origin on WebSocket upgrades. Check it against the
-    // same allowlist as HTTP CORS. Non-browser clients without Origin still
-    // need a valid JWT below.
+    // same allowlist as HTTP CORS before consuming the ticket. Non-browser
+    // clients without Origin still need a valid ticket below.
     const origin = typeof info.req.headers.origin === 'string' ? info.req.headers.origin : '';
     if (origin && !isOriginAllowed(origin)) {
-      done(false, 403, 'Origin not allowed');
+      void (async () => {
+        try {
+          await recordAuditEvent({
+            eventType: 'session.ws_connection.rejected',
+            action: 'ws.connect',
+            result: 'FAILURE',
+            req: rawReq,
+            metadata: { reason: 'origin_not_allowed', origin, method: 'GET', path: '/ws' },
+          });
+        } catch {
+          // Audit failures must never accept or change the rejected upgrade.
+        }
+        done(false, 403, 'Origin not allowed');
+      })();
       return;
     }
-    let token = '';
+    let ticket = '';
     try {
       const url = new URL(info.req.url || '', 'http://localhost');
-      token = url.searchParams.get('token') || '';
+      ticket = url.searchParams.get('ticket') || '';
     } catch {
-      token = '';
+      ticket = '';
     }
-    const payload = token ? verifyAccessToken(token) : null;
-    if (!payload) {
-      done(false, 401, 'Unauthorized');
+    if (!ticket) {
+      void (async () => {
+        try {
+          await recordAuditEvent({
+            eventType: 'session.ws_auth.failure',
+            action: 'ws.authenticate',
+            result: 'FAILURE',
+            req: rawReq,
+            metadata: { reason: 'missing_ticket', method: 'GET', path: '/ws' },
+          });
+        } catch {
+          // Ignore audit failures.
+        }
+        done(false, 401, 'Unauthorized');
+      })();
       return;
     }
-    (info.req as unknown as { auth?: unknown }).auth = payload;
-    done(true);
+    // Tickets are consumed atomically in Redis. Fail closed with 503 when the
+    // security store is unavailable instead of accepting the connection.
+    void (async () => {
+      try {
+        const outcome = await consumeWsTicketDetailed(ticket);
+        if (!outcome.ok) {
+          if (outcome.reason === 'reused') {
+            await recordAuditEvent({
+              eventType: 'session.ws_ticket.reuse_suspected',
+              action: 'ws.authenticate',
+              result: 'FAILURE',
+              req: rawReq,
+              metadata: { reason: 'ticket_reuse', method: 'GET', path: '/ws' },
+            });
+            await recordAuditEvent({
+              eventType: 'session.ws_auth.failure',
+              action: 'ws.authenticate',
+              result: 'FAILURE',
+              req: rawReq,
+              metadata: { reason: 'ticket_reused', method: 'GET', path: '/ws' },
+            });
+          } else {
+            await recordAuditEvent({
+              eventType: 'session.ws_auth.failure',
+              action: 'ws.authenticate',
+              result: 'FAILURE',
+              req: rawReq,
+              metadata: { reason: outcome.reason, method: 'GET', path: '/ws' },
+            });
+          }
+          done(false, 401, 'Unauthorized');
+          return;
+        }
+        if (outcome.record.fid && !(await isRefreshFamilyActive(outcome.record.fid))) {
+          await recordAuditEvent({
+            eventType: 'session.ws_auth.failure',
+            action: 'ws.authenticate',
+            result: 'FAILURE',
+            req: rawReq,
+            metadata: { reason: 'session_revoked', method: 'GET', path: '/ws' },
+          });
+          done(false, 401, 'Unauthorized');
+          return;
+        }
+        (info.req as unknown as { auth?: { jti: string; fid?: string } }).auth = {
+          jti: outcome.record.jti,
+          ...(outcome.record.fid ? { fid: outcome.record.fid } : {}),
+        };
+        done(true);
+      } catch (error) {
+        if (isSecurityStoreError(error)) {
+          try {
+            await recordAuditEvent({
+              eventType: 'session.ws_connection.rejected',
+              action: 'ws.authenticate',
+              result: 'FAILURE',
+              req: rawReq,
+              metadata: { reason: 'security_store_unavailable', method: 'GET', path: '/ws' },
+            });
+          } catch {
+            // Ignore audit failures while the security store is unavailable.
+          }
+          done(false, 503, 'Service Unavailable');
+        } else {
+          console.error('WebSocket ticket verification failed:', error);
+          done(false, 500, 'Internal Server Error');
+        }
+      }
+    })();
   },
 });
 
 wss.on('connection', (ws, req) => {
-  const auth = (req as unknown as { auth?: { jti?: string } }).auth;
+  const auth = (req as unknown as { auth?: { jti?: string; fid?: string } }).auth;
   console.log('Frontend client connected via WebSocket');
   frontendClients.add(ws);
   if (auth?.jti) wsTokenJtis.set(ws, auth.jti);
+  if (auth?.fid) wsTokenFids.set(ws, auth.fid);
 
   // Send current activity events on connect
   ws.send(
@@ -2672,6 +3915,7 @@ wss.on('connection', (ws, req) => {
     console.log('Frontend client disconnected');
     frontendClients.delete(ws);
     wsTokenJtis.delete(ws);
+    wsTokenFids.delete(ws);
   });
 
   ws.on('error', (error) => {

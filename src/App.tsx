@@ -11,6 +11,7 @@ import { Assistant } from './pages/Assistant';
 import { Settings } from './pages/Settings';
 import { Login } from './pages/Login';
 import { useAuth } from './hooks/useAuth';
+import { getAuthToken } from './services/authService';
 import { haClient } from './services/homeAssistantService';
 
 function App() {
@@ -20,6 +21,16 @@ function App() {
     if (authenticated) haClient.connectWebSocket();
     else haClient.disconnectWebSocket();
   }, [authenticated]);
+
+  useEffect(() => {
+    const handleTokenChanged = () => {
+      if (!getAuthToken()) return;
+      haClient.disconnectWebSocket();
+      haClient.connectWebSocket();
+    };
+    window.addEventListener('nexa:auth-token-changed', handleTokenChanged);
+    return () => window.removeEventListener('nexa:auth-token-changed', handleTokenChanged);
+  }, []);
 
   if (!authenticated) {
     return (

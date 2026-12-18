@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ConnectionStatusIndicator } from '../components/ConnectionStatusIndicator';
+import { MfaSecurityCard } from '../components/MfaSecurityCard';
 import { getTimers, saveTimer, deleteTimer, type LightTimer } from '../services/homeAssistantService';
 
 export const Settings: React.FC = () => {
@@ -77,6 +78,9 @@ export const Settings: React.FC = () => {
           <div className="mb-8">
             <ConnectionStatusIndicator />
           </div>
+
+          {/* Stage 5 MFA security */}
+          <MfaSecurityCard />
 
           {/* Automatic Light Timers */}
           <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-6 mb-8 border border-gray-100">

@@ -1,5 +1,6 @@
 // Security smoke test: CORS allowlist, preflight, security headers, body limits,
-// login/JWT flow, WebSocket origin checks, token expiry and logout revocation.
+// login/JWT flow, WebSocket one-time ticket + origin checks, ticket expiry and
+// logout revocation.
 // Starts the real backend with a test-only admin account (generated in this
 // script), a temporary data folder and no Home Assistant connection.
 // No real secrets are used or printed.
@@ -9,6 +10,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { ensureTestRedis } from './test-redis.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -25,6 +27,7 @@ const ALLOWED_DEV_ORIGIN = 'http://localhost:5173';
 const PREVIEW_ORIGIN = 'https://nexasmarthomeio--nexa-security-check-vbqyrlvw.web.app';
 const BAD_ORIGIN = 'https://evil.example.test';
 
+let testRedis;
 let failures = 0;
 function check(name, cond, extra = '') {
   if (cond) console.log(`PASS  ${name}`);
@@ -66,6 +69,9 @@ async function startBackend(port, extraEnv) {
       AI_API_KEY: '',
       AI_MODEL: '',
       SOCKS_PROXY_URL: '',
+      // Always point the backend at the disposable test Redis, never at a
+      // production REDIS_URL that might be present in the environment.
+      REDIS_URL: testRedis ? testRedis.url : '',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -96,9 +102,9 @@ function req(port, p, opts = {}) {
   return fetch(`http://127.0.0.1:${port}${p}`, { ...rest, headers });
 }
 
-function tryWebSocket(port, token, origin) {
+function tryWebSocket(port, query, origin) {
   return new Promise((resolve) => {
-    const url = `ws://127.0.0.1:${port}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const url = `ws://127.0.0.1:${port}/ws${query ? `?${query}` : ''}`;
     const headers = origin ? { Origin: origin } : {};
     const ws = new WebSocket(url, { headers });
     let settled = false;
@@ -115,7 +121,7 @@ function tryWebSocket(port, token, origin) {
   });
 }
 
-function wsClosesWith(ws, msg) {
+function wsClosesWith(ws) {
   return new Promise((resolve) => {
     ws.on('close', (code, reason) => resolve({ code, reason: reason.toString() }));
     setTimeout(() => resolve({ code: 0, reason: 'timeout' }), 4000);
@@ -124,6 +130,7 @@ function wsClosesWith(ws, msg) {
 
 async function main() {
   let backend;
+  testRedis = await ensureTestRedis();
   try {
     console.log('Mode A: CORS_ORIGINS configured');
     backend = await startBackend(3121, {});
@@ -227,6 +234,15 @@ async function main() {
     check('X-Frame-Options: DENY', r.headers.get('x-frame-options') === 'DENY');
     check('Referrer-Policy: no-referrer', r.headers.get('referrer-policy') === 'no-referrer');
     check('X-Powered-By is removed', r.headers.get('x-powered-by') === null);
+    const apiCsp = r.headers.get('content-security-policy') || '';
+    check(
+      'API CSP denies document rendering',
+      ["default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'"].every((part) => apiCsp.includes(part)),
+      apiCsp,
+    );
+    const hsts = r.headers.get('strict-transport-security') || '';
+    check('Strict-Transport-Security is one year with subdomains', hsts.includes('max-age=31536000') && hsts.includes('includeSubDomains'), hsts);
+    check('Error API response carries Cache-Control: no-store', (r.headers.get('cache-control') || '').includes('no-store'));
 
     // ----- Login and JWT regression -----
     r = await req(3121, '/api/auth/login', {
@@ -270,30 +286,72 @@ async function main() {
     });
     check('oversized JSON body -> 413', r.status === 413, `status=${r.status}`);
 
-    // ----- WebSocket origin and auth checks -----
-    let wsResult = await tryWebSocket(3121, token, ALLOWED_ORIGIN);
-    check('WebSocket with valid token + allowed origin opens', wsResult.opened === true, JSON.stringify(wsResult));
+    // ----- WebSocket ticket endpoint -----
+    const ticketQuery = (ticket) => `ticket=${encodeURIComponent(ticket)}`;
+    const issueTicket = async (t = token, origin = ALLOWED_ORIGIN) => {
+      const res = await req(3121, '/api/auth/ws-ticket', { method: 'POST', token: t, origin });
+      const json = await res.json().catch(() => ({}));
+      return { res, json };
+    };
 
-    wsResult = await tryWebSocket(3121, token, BAD_ORIGIN);
-    check('WebSocket with valid token + disallowed origin is rejected (403)', wsResult.status === 403, JSON.stringify(wsResult));
+    r = await req(3121, '/api/auth/ws-ticket', { method: 'POST', origin: ALLOWED_ORIGIN });
+    check('WS ticket request without token -> 401', r.status === 401, `status=${r.status}`);
+    r = await req(3121, '/api/auth/ws-ticket', { method: 'POST', token: 'forged.token.value' });
+    check('WS ticket request with forged token -> 401', r.status === 401, `status=${r.status}`);
+    r = await req(3121, '/api/auth/ws-ticket', { method: 'POST', token: expired });
+    check('WS ticket request with expired token -> 401', r.status === 401, `status=${r.status}`);
+    r = await req(3121, '/api/auth/ws-ticket', { method: 'POST', token, origin: BAD_ORIGIN });
+    check('WS ticket request from disallowed origin -> 403', r.status === 403, `status=${r.status}`);
+    r = await req(3121, '/api/auth/ws-ticket', {
+      method: 'POST',
+      token,
+      origin: ALLOWED_ORIGIN,
+      body: JSON.stringify({ unexpected: true }),
+    });
+    check('WS ticket request with unexpected body -> 400 and no ticket', r.status === 400 && !(await r.json().catch(() => ({}))).ticket, `status=${r.status}`);
+    r = await req(3121, '/api/auth/ws-ticket?unexpected=1', { method: 'POST', token, origin: ALLOWED_ORIGIN });
+    check('WS ticket request with unexpected query -> 400 and no ticket', r.status === 400 && !(await r.json().catch(() => ({}))).ticket, `status=${r.status}`);
 
-    wsResult = await tryWebSocket(3121, token);
-    check('WebSocket with valid token + no Origin opens (non-browser client)', wsResult.opened === true, JSON.stringify(wsResult));
+    let ticketRes = await issueTicket();
+    const ticket = ticketRes.json.ticket;
+    check('WS ticket request with valid token -> 200', ticketRes.res.status === 200 && ticketRes.json.success === true, `status=${ticketRes.res.status}`);
+    check('WS ticket response has Cache-Control: no-store', (ticketRes.res.headers.get('cache-control') || '').includes('no-store'));
+    check('WS ticket response returns ticket + expiresInSeconds=30', typeof ticket === 'string' && ticket.length >= 43 && ticketRes.json.expiresInSeconds === 30, JSON.stringify(ticketRes.json));
+    check('WS ticket response does not leak the JWT', typeof ticket === 'string' && !JSON.stringify(ticketRes.json).includes(token) && !JSON.stringify(ticketRes.json).includes(TEST_SECRET));
+
+    // ----- WebSocket ticket + origin checks -----
+    let wsResult = await tryWebSocket(3121, ticketQuery(ticket), ALLOWED_ORIGIN);
+    check('WebSocket with valid ticket + allowed origin opens', wsResult.opened === true, JSON.stringify(wsResult));
+
+    wsResult = await tryWebSocket(3121, ticketQuery(ticket), ALLOWED_ORIGIN);
+    check('WebSocket with reused ticket is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
+
+    wsResult = await tryWebSocket(3121, `token=${encodeURIComponent(token)}`, ALLOWED_ORIGIN);
+    check('WebSocket with JWT in ?token= is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
+
+    wsResult = await tryWebSocket(3121, ticketQuery(token), ALLOWED_ORIGIN);
+    check('WebSocket with JWT passed as ?ticket= is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
+
+    wsResult = await tryWebSocket(3121, ticketQuery('not-a-real-ticket'), ALLOWED_ORIGIN);
+    check('WebSocket with forged ticket is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
+
+    ticketRes = await issueTicket();
+    wsResult = await tryWebSocket(3121, ticketQuery(ticketRes.json.ticket), BAD_ORIGIN);
+    check('WebSocket with valid ticket + disallowed origin is rejected (403)', wsResult.status === 403, JSON.stringify(wsResult));
+
+    wsResult = await tryWebSocket(3121, ticketQuery(ticketRes.json.ticket));
+    check('WebSocket with valid ticket + no Origin opens (non-browser client)', wsResult.opened === true, JSON.stringify(wsResult));
 
     wsResult = await tryWebSocket(3121, '', ALLOWED_ORIGIN);
-    check('WebSocket without token is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
+    check('WebSocket without ticket is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
 
     wsResult = await tryWebSocket(3121, '', BAD_ORIGIN);
-    check('WebSocket without token + bad origin is rejected (403)', wsResult.status === 403, JSON.stringify(wsResult));
+    check('WebSocket without ticket + bad origin is rejected (403)', wsResult.status === 403, JSON.stringify(wsResult));
 
-    wsResult = await tryWebSocket(3121, expired, ALLOWED_ORIGIN);
-    check('WebSocket with expired token is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
-
-    wsResult = await tryWebSocket(3121, 'forged.token.value', ALLOWED_ORIGIN);
-    check('WebSocket with forged token is rejected (401)', wsResult.status === 401, JSON.stringify(wsResult));
-
-    // ----- Logout closes sockets with that token -----
-    const openWs = new WebSocket(`ws://127.0.0.1:3121/ws?token=${encodeURIComponent(token)}`, { headers: { Origin: ALLOWED_ORIGIN } });
+    // ----- Logout closes sockets and rejects outstanding tickets -----
+    const liveTicket = (await issueTicket()).json.ticket;
+    const revokedSessionTicket = (await issueTicket()).json.ticket;
+    const openWs = new WebSocket(`ws://127.0.0.1:3121/ws?${ticketQuery(liveTicket)}`, { headers: { Origin: ALLOWED_ORIGIN } });
     await new Promise((resolve, reject) => {
       openWs.once('open', resolve);
       openWs.once('error', reject);
@@ -306,8 +364,12 @@ async function main() {
     check('logout closes the WebSocket with code 4401', closed.code === 4401, JSON.stringify(closed));
     r = await req(3121, '/api/auth/me', { token });
     check('revoked token is rejected on HTTP -> 401', r.status === 401, `status=${r.status}`);
-    wsResult = await tryWebSocket(3121, token, ALLOWED_ORIGIN);
-    check('revoked token is rejected on WebSocket (401)', wsResult.status === 401, JSON.stringify(wsResult));
+    r = await req(3121, '/api/auth/ws-ticket', { method: 'POST', token, origin: ALLOWED_ORIGIN });
+    check('WS ticket request with revoked token -> 401', r.status === 401, `status=${r.status}`);
+    wsResult = await tryWebSocket(3121, ticketQuery(revokedSessionTicket), ALLOWED_ORIGIN);
+    check('ticket issued before logout is rejected on WebSocket (401)', wsResult.status === 401, JSON.stringify(wsResult));
+    wsResult = await tryWebSocket(3121, ticketQuery(liveTicket), ALLOWED_ORIGIN);
+    check('consumed ticket is rejected after logout (401)', wsResult.status === 401, JSON.stringify(wsResult));
 
     // ----- CORS_ORIGINS empty -> development defaults only -----
     await stopBackend(backend);
@@ -328,6 +390,7 @@ async function main() {
     check('other origins are rejected when CORS_ORIGINS is empty', r.status === 403, `status=${r.status}`);
   } finally {
     await stopBackend(backend);
+    if (testRedis) await testRedis.stop();
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

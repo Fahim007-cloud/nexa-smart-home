@@ -1,12 +1,18 @@
-import bcrypt from 'bcrypt';
+﻿import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
+import { isSecurityStoreError } from './redis.js';
+import { recordAuditEvent } from './auditLog.js';
+import { checkAccessSessionState } from './refreshStore.js';
 
 export interface AuthPayload {
   email: string;
   jti: string;
   exp: number;
+  fid?: string;
+  mfaVerified?: boolean;
+  mfaEpoch?: number;
 }
 
 export interface AuthRequest extends Request {
@@ -21,8 +27,38 @@ export function getJwtSecret(): string {
   return envValue('JWT_SECRET');
 }
 
-function getJwtExpiresIn(): string {
-  return envValue('JWT_EXPIRES_IN', '12h') || '12h';
+const DEFAULT_ACCESS_TOKEN_SECONDS = 300;
+const MAX_ACCESS_TOKEN_SECONDS = 600;
+
+function parseDurationSeconds(raw: string): number | null {
+  const match = /^(\d+)\s*([smhd])?$/i.exec(raw.trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = (match[2] || 's').toLowerCase();
+  const multiplier = unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'd' ? 86400 : 1;
+  return amount * multiplier;
+}
+
+// Stage 5: short-lived access tokens. The default is 5 minutes and any larger
+// configured value is capped at 10 minutes. Very small values remain possible
+// for local expiry tests.
+export function getJwtExpiresInSeconds(): number {
+  const parsed = parseDurationSeconds(envValue('JWT_EXPIRES_IN', '5m') || '5m');
+  if (parsed === null) return DEFAULT_ACCESS_TOKEN_SECONDS;
+  return Math.min(MAX_ACCESS_TOKEN_SECONDS, Math.max(1, parsed));
+}
+
+function getJwtIssuer(): string {
+  return envValue('JWT_ISSUER', 'nexa-smart-home-backend') || 'nexa-smart-home-backend';
+}
+
+function getJwtAudience(): string {
+  return envValue('JWT_AUDIENCE', 'nexa-smart-home') || 'nexa-smart-home';
+}
+
+function requireIssuerAudience(): boolean {
+  return envValue('JWT_REQUIRE_ISSUER_AUDIENCE', '').toLowerCase() === 'true';
 }
 
 export function getAdminEmail(): string {
@@ -37,99 +73,19 @@ export function isAuthConfigured(): boolean {
   return Boolean(getJwtSecret() && getAdminEmail() && getAdminPasswordHash());
 }
 
-// ===== Revoked tokens (for logout) =====
+// ===== Redis-backed security state =====
+// Token revocation and login attempt tracking are stored in Redis so they are
+// shared across backend instances and survive restarts. Failures throw
+// SecurityStoreUnavailableError; callers must fail closed (never fall back to
+// process memory).
 
-const revokedTokens = new Map<string, number>();
-
-function pruneRevokedTokens(): void {
-  const now = Date.now();
-  for (const [jti, expMs] of revokedTokens) {
-    if (expMs <= now) revokedTokens.delete(jti);
-  }
-}
-
-export function revokeToken(jti: string, expSeconds: number): void {
-  revokedTokens.set(jti, expSeconds * 1000);
-  pruneRevokedTokens();
-}
-
-export function isTokenRevoked(jti: string): boolean {
-  pruneRevokedTokens();
-  return revokedTokens.has(jti);
-}
-
-// ===== Login rate limiting =====
-
-interface AttemptState {
-  failures: number;
-  windowStart: number;
-  lockedUntil: number;
-}
-
-const loginAttempts = new Map<string, AttemptState>();
-
-function getMaxAttempts(): number {
-  const raw = Number(envValue('AUTH_LOGIN_MAX_ATTEMPTS', '5'));
-  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 5;
-}
-
-function getWindowMs(): number {
-  const raw = Number(envValue('AUTH_LOGIN_WINDOW_MINUTES', '15'));
-  const minutes = Number.isFinite(raw) && raw >= 1 ? raw : 15;
-  return minutes * 60_000;
-}
-
-function loginKeys(ip: string, email: string): string[] {
-  const keys = [`ip:${ip}`];
-  if (email) keys.push(`email:${email}`);
-  return keys;
-}
-
-export function getLoginBlock(ip: string, email: string): { blocked: boolean; retryAfterSeconds: number } {
-  const now = Date.now();
-  const windowMs = getWindowMs();
-  let retryAfterSeconds = 0;
-
-  for (const key of loginKeys(ip, email)) {
-    const state = loginAttempts.get(key);
-    if (!state) continue;
-    if (state.lockedUntil > now) {
-      retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil((state.lockedUntil - now) / 1000));
-    } else if (now - state.windowStart > windowMs) {
-      loginAttempts.delete(key);
-    }
-  }
-
-  return { blocked: retryAfterSeconds > 0, retryAfterSeconds };
-}
-
-export function recordLoginFailure(ip: string, email: string): void {
-  const now = Date.now();
-  const windowMs = getWindowMs();
-  const maxAttempts = getMaxAttempts();
-
-  for (const key of loginKeys(ip, email)) {
-    let state = loginAttempts.get(key);
-    if (!state || now - state.windowStart > windowMs) {
-      state = { failures: 0, windowStart: now, lockedUntil: 0 };
-    }
-    state.failures += 1;
-    if (state.failures >= maxAttempts) {
-      state.lockedUntil = now + windowMs;
-    }
-    loginAttempts.set(key, state);
-  }
-
-  if (loginAttempts.size > 5000) {
-    for (const [key, state] of loginAttempts) {
-      if (state.lockedUntil <= now && now - state.windowStart > windowMs) loginAttempts.delete(key);
-    }
-  }
-}
-
-export function clearLoginFailures(ip: string, email: string): void {
-  for (const key of loginKeys(ip, email)) loginAttempts.delete(key);
-}
+export {
+  clearLoginFailures,
+  getLoginBlock,
+  isTokenRevoked,
+  recordLoginFailure,
+  revokeToken,
+} from './securityStore.js';
 
 // ===== Password check and JWT =====
 
@@ -154,40 +110,115 @@ export async function verifyCredentials(email: string, password: string): Promis
   return emailMatches && passwordMatches;
 }
 
-export function issueAccessToken(email: string): { token: string; expiresInSeconds: number; expiresAt: string } {
+export function issueAccessToken(
+  email: string,
+  options: { fid?: string; mfaVerified?: boolean; mfaEpoch?: number } = {},
+): {
+  token: string;
+  expiresInSeconds: number;
+  expiresAt: string;
+  jti: string;
+} {
   const secret = getJwtSecret();
   if (!secret) throw new Error('JWT_SECRET is not configured');
 
   const jti = randomUUID();
-  const expiresIn = getJwtExpiresIn();
-  const options = {
+  const expiresInSeconds = getJwtExpiresInSeconds();
+  const claims: Record<string, unknown> = {
+    sub: email,
+    email,
+    jti,
+    iss: getJwtIssuer(),
+    aud: getJwtAudience(),
+    me: options.mfaEpoch ?? 0,
+  };
+  if (options.fid) claims.fid = options.fid;
+  claims.amr = options.mfaVerified ? ['pwd', 'mfa'] : ['pwd'];
+  const token = jwt.sign(claims, secret, {
     algorithm: 'HS256',
-    expiresIn,
-  } as jwt.SignOptions;
-  const token = jwt.sign({ sub: email, email, jti }, secret, options);
+    expiresIn: expiresInSeconds,
+  } as jwt.SignOptions);
   const decoded = jwt.decode(token) as { exp?: number } | null;
-  const exp = decoded?.exp ?? Math.floor(Date.now() / 1000) + 3600;
+  const exp = decoded?.exp ?? Math.floor(Date.now() / 1000) + expiresInSeconds;
   return {
     token,
     expiresInSeconds: Math.max(0, exp - Math.floor(Date.now() / 1000)),
     expiresAt: new Date(exp * 1000).toISOString(),
+    jti,
   };
 }
 
-export function verifyAccessToken(token: string): AuthPayload | null {
+export type TokenFailureReason = 'missing' | 'invalid' | 'expired' | 'revoked';
+
+export type TokenVerificationResult =
+  | { ok: true; payload: AuthPayload }
+  | { ok: false; reason: TokenFailureReason; email?: string; jti?: string; exp?: number };
+
+export async function verifyAccessTokenDetailed(token: string): Promise<TokenVerificationResult> {
+  if (!token) return { ok: false, reason: 'missing' };
   const secret = getJwtSecret();
-  if (!secret || !token) return null;
+  if (!secret) return { ok: false, reason: 'invalid' };
+
+  let payload: string | jwt.JwtPayload;
   try {
-    const payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
-    if (typeof payload === 'string' || !payload.exp) return null;
-    const email = typeof payload.email === 'string' ? payload.email : typeof payload.sub === 'string' ? payload.sub : '';
-    const jti = typeof payload.jti === 'string' ? payload.jti : '';
-    if (!email || !jti) return null;
-    if (isTokenRevoked(jti)) return null;
-    return { email, jti, exp: payload.exp };
-  } catch {
-    return null;
+    payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
+  } catch (error) {
+    const name = (error as { name?: string } | null)?.name;
+    return { ok: false, reason: name === 'TokenExpiredError' ? 'expired' : 'invalid' };
   }
+  if (typeof payload === 'string' || typeof payload.exp !== 'number') {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (typeof payload.sub !== 'string' || !payload.sub) return { ok: false, reason: 'invalid' };
+  const email = typeof payload.email === 'string' && payload.email ? payload.email : payload.sub;
+  const jti = typeof payload.jti === 'string' ? payload.jti : '';
+  if (!email || !jti) return { ok: false, reason: 'invalid' };
+
+  // Issuer/audience claims are checked when present. New tokens always include
+  // them; JWT_REQUIRE_ISSUER_AUDIENCE=true rejects legacy tokens without them.
+  if (payload.iss !== undefined) {
+    if (typeof payload.iss !== 'string' || payload.iss !== getJwtIssuer()) {
+      return { ok: false, reason: 'invalid' };
+    }
+  } else if (requireIssuerAudience()) {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (payload.aud !== undefined) {
+    const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    if (!audiences.includes(getJwtAudience())) return { ok: false, reason: 'invalid' };
+  } else if (requireIssuerAudience()) {
+    return { ok: false, reason: 'invalid' };
+  }
+
+  const fid = typeof payload.fid === 'string' && payload.fid ? payload.fid : undefined;
+  const mfaEpochRaw = payload.me;
+  const mfaEpoch = mfaEpochRaw === undefined ? 0 : Number(mfaEpochRaw);
+  if (!Number.isFinite(mfaEpoch) || mfaEpoch < 0) return { ok: false, reason: 'invalid' };
+  const mfaVerified = Array.isArray(payload.amr) && payload.amr.includes('mfa');
+
+  // One Redis check verifies JTI revocation, refresh-family revocation and the
+  // MFA epoch. Redis failures propagate as SecurityStoreUnavailableError so the
+  // request fails closed with 503 instead of being treated as a valid session.
+  const sessionState = await checkAccessSessionState(jti, fid, email, mfaEpoch);
+  if (sessionState !== 'ok') {
+    return { ok: false, reason: 'revoked', email, jti, exp: payload.exp };
+  }
+  return {
+    ok: true,
+    payload: {
+      email,
+      jti,
+      exp: payload.exp,
+      ...(fid ? { fid } : {}),
+      ...(mfaVerified ? { mfaVerified: true } : {}),
+      mfaEpoch,
+    },
+  };
+}
+
+export async function verifyAccessToken(token: string): Promise<AuthPayload | null> {
+  const result = await verifyAccessTokenDetailed(token);
+  return result.ok ? result.payload : null;
 }
 
 export function extractBearerToken(req: Request): string {
@@ -196,14 +227,37 @@ export function extractBearerToken(req: Request): string {
   return header.slice(7).trim();
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
-  const token = extractBearerToken(req);
-  const payload = token ? verifyAccessToken(token) : null;
-  if (!payload) {
-    return res.status(401).json({ success: false, error: 'Authentication required' });
+export async function requireAuth(req: Request, res: Response, next: NextFunction) {
+  try {
+    const token = extractBearerToken(req);
+    const detail = await verifyAccessTokenDetailed(token);
+    if (!detail.ok) {
+      await recordAuditEvent({
+        eventType: detail.reason === 'revoked' ? 'auth.token.revoked' : 'auth.token.invalid',
+        action: 'auth.authenticate',
+        result: 'FAILURE',
+        req,
+        actor: detail.email,
+        sessionJti: detail.jti,
+        metadata: {
+          reason: detail.reason,
+          method: req.method,
+          path: req.path,
+        },
+      });
+      // Header lets the frontend distinguish an expired access token (refresh
+      // and retry) from a revoked/invalid session (clear state).
+      res.setHeader('X-Auth-Reason', detail.reason);
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    (req as AuthRequest).auth = detail.payload;
+    next();
+  } catch (error) {
+    if (isSecurityStoreError(error)) {
+      return res.status(503).json({ success: false, error: 'Security service unavailable' });
+    }
+    next(error);
   }
-  (req as AuthRequest).auth = payload;
-  next();
 }
 
 export function getClientIp(req: Request): string {

@@ -1,11 +1,15 @@
 node_modules
+dist
+coverage
 .env
 .env.*
 !.env.example
 data
+scripts
 *.log
 npm-debug.log*
 .git
 .gitignore
 Dockerfile
 .dockerignore
+.DS_Store

@@ -40,8 +40,24 @@ services:
       - key: JWT_SECRET
         sync: false
       - key: JWT_EXPIRES_IN
-        value: 12h
+        value: 5m
+      - key: JWT_ISSUER
+        value: nexa-smart-home-backend
+      - key: JWT_AUDIENCE
+        value: nexa-smart-home
+      - key: JWT_REQUIRE_ISSUER_AUDIENCE
+        value: "true"
       - key: AUTH_LOGIN_MAX_ATTEMPTS
         value: "5"
       - key: AUTH_LOGIN_WINDOW_MINUTES
         value: "15"
+      - key: REDIS_URL
+        sync: false
+      - key: MFA_ENCRYPTION_KEY
+        sync: false
+      - key: AUTH_REFRESH_TOKEN_TTL_DAYS
+        value: "7"
+      - key: AUTH_REFRESH_COOKIE_SECURE
+        value: "true"
+      - key: AUTH_REFRESH_COOKIE_SAMESITE
+        value: "none"

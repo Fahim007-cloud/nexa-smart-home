@@ -3,11 +3,13 @@
 # 1. Start tailscaled in userspace networking mode (no /dev/net/tun, no privileges).
 # 2. Expose a local SOCKS5 proxy on 127.0.0.1:1055 for Tailscale-bound traffic.
 # 3. Join the tailnet with TS_AUTHKEY and device name TS_HOSTNAME.
-# 4. Run the existing backend with `npm start`.
+# 4. Run the compiled backend with `node dist/server.js`.
 set -eu
 
-TS_SOCKET="/var/run/tailscale/tailscaled.sock"
-TS_STATE="/var/lib/tailscale/tailscaled.state"
+TS_STATE_DIR="${TS_STATE_DIR:-/var/lib/tailscale}"
+TS_RUN_DIR="${TS_RUN_DIR:-/var/run/tailscale}"
+TS_SOCKET="$TS_RUN_DIR/tailscaled.sock"
+TS_STATE="$TS_STATE_DIR/tailscaled.state"
 TS_SOCKS5="127.0.0.1:1055"
 TS_DEFAULT_HOSTNAME="nexa-smart-home-render"
 
@@ -57,7 +59,7 @@ fi
 HOSTNAME_VALUE="${TS_HOSTNAME:-$TS_DEFAULT_HOSTNAME}"
 
 # tailscaled must be able to write its state and socket.
-mkdir -p /var/lib/tailscale /var/run/tailscale
+mkdir -p "$TS_STATE_DIR" "$TS_RUN_DIR"
 
 log "Starting tailscaled (userspace networking, SOCKS5 on $TS_SOCKS5)"
 tailscaled \
@@ -89,10 +91,10 @@ if ! tailscale --socket="$TS_SOCKET" up --auth-key="$TS_AUTHKEY" --hostname="$HO
 fi
 log "Tailscale is connected."
 
-# Start the existing backend with its existing start command.
+# Start the compiled backend directly; no package manager or tsx in runtime.
 cd /app
-log "Starting NEXA backend (npm start)"
-npm start &
+log "Starting NEXA backend (node dist/server.js)"
+node dist/server.js &
 APP_PID=$!
 
 # Wait for the backend. A trap handles SIGTERM/SIGINT; a backend exit ends the script.
