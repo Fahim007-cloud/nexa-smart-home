@@ -22,6 +22,7 @@ const TEST_PASSWORD = 'Test-Password-12345';
 const TEST_SECRET = 'test-only-jwt-secret-for-smoke-tests-0123456789abcdef';
 const ALLOWED_ORIGIN = 'https://app.example.test';
 const ALLOWED_DEV_ORIGIN = 'http://localhost:5173';
+const PREVIEW_ORIGIN = 'https://nexasmarthomeio--nexa-security-check-vbqyrlvw.web.app';
 const BAD_ORIGIN = 'https://evil.example.test';
 
 let failures = 0;
@@ -138,6 +139,9 @@ async function main() {
     r = await req(3121, '/health', { origin: ALLOWED_DEV_ORIGIN });
     check('allowed dev origin is accepted too', r.status === 200 && r.headers.get('access-control-allow-origin') === ALLOWED_DEV_ORIGIN);
 
+    r = await req(3121, '/health', { origin: PREVIEW_ORIGIN });
+    check('Firebase preview origin is accepted alongside configured origins', r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
+
     // ----- Disallowed origin -----
     r = await req(3121, '/health', { origin: BAD_ORIGIN });
     check('disallowed origin GET /health -> 403', r.status === 403, `status=${r.status}`);
@@ -177,6 +181,21 @@ async function main() {
       headers: { 'Access-Control-Request-Method': 'POST' },
     });
     check('preflight from disallowed origin is rejected', r.status === 403, `status=${r.status}`);
+
+    const previewPreflight = await req(3121, '/api/auth/login', {
+      method: 'OPTIONS',
+      origin: PREVIEW_ORIGIN,
+      headers: {
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type,authorization',
+      },
+    });
+    check('preflight from Firebase preview origin succeeds', previewPreflight.status === 204, `status=${previewPreflight.status}`);
+    check('preflight echoes exact Firebase preview origin', previewPreflight.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
+    check(
+      'preflight allows credentials without wildcard origin',
+      previewPreflight.headers.get('access-control-allow-credentials') === 'true' && previewPreflight.headers.get('access-control-allow-origin') !== '*',
+    );
 
     // ----- Security headers -----
     check('X-Content-Type-Options: nosniff', r.headers.get('x-content-type-options') === 'nosniff');
@@ -275,6 +294,8 @@ async function main() {
     check('dev origin http://localhost:5173 is allowed by default', r.status === 200 && r.headers.get('access-control-allow-origin') === ALLOWED_DEV_ORIGIN);
     r = await req(3122, '/health', { origin: 'http://127.0.0.1:5173' });
     check('dev origin http://127.0.0.1:5173 is allowed by default', r.status === 200 && r.headers.get('access-control-allow-origin') === 'http://127.0.0.1:5173');
+    r = await req(3122, '/health', { origin: PREVIEW_ORIGIN });
+    check('Firebase preview origin is accepted with CORS_ORIGINS empty', r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
     r = await req(3122, '/health', { origin: ALLOWED_ORIGIN });
     check('other origins are rejected when CORS_ORIGINS is empty', r.status === 403, `status=${r.status}`);
   } finally {

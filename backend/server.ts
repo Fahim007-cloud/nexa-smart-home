@@ -84,13 +84,18 @@ app.disable('x-powered-by');
 
 // Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
 // list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
-// When it is not set, only local Vite development origins are allowed.
+// When it is not set, local Vite development origins and the Firebase preview
+// origin below are allowed.
 const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const FIREBASE_PREVIEW_ORIGINS = [
+  'https://nexasmarthomeio--nexa-security-check-vbqyrlvw.web.app',
+];
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
   .split(',')
   .map((origin) => origin.trim().replace(/\/+$/, '').toLowerCase())
   .filter(Boolean);
-const allowedOrigins = new Set(CORS_ORIGINS.length > 0 ? CORS_ORIGINS : DEFAULT_DEV_ORIGINS);
+const configuredOrigins = CORS_ORIGINS.length > 0 ? CORS_ORIGINS : DEFAULT_DEV_ORIGINS;
+const allowedOrigins = new Set([...configuredOrigins, ...FIREBASE_PREVIEW_ORIGINS]);
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return false;
