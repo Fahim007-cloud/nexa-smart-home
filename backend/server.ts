@@ -141,7 +141,13 @@ dotenv.config();
 await initRedis();
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const rawPort = (process.env.PORT || '').trim();
+const parsedPort = rawPort ? Number(rawPort) : 3001;
+const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3001;
+const HOST = '0.0.0.0';
+if (rawPort && PORT !== parsedPort) {
+  console.warn(`PORT is invalid. Using ${PORT}.`);
+}
 
 // Render runs behind a reverse proxy. Trust one proxy hop so req.ip is the real
 // client IP (used by the login rate limiter).
@@ -3751,8 +3757,9 @@ await loadActivityStore();
 await loadAutomationStore();
 await loadEnergyStore();
 
-const server = app.listen(PORT, () => {
-  console.log(`NEXA HA Bridge server running on http://localhost:${PORT}`);
+console.log(`Starting NEXA backend listener on ${HOST}:${PORT}`);
+const server = app.listen(PORT, HOST, () => {
+  console.log(`NEXA HA Bridge server running on http://${HOST}:${PORT}`);
 
   // Connect to Home Assistant in the background
   void checkHaRest(true);
@@ -3764,6 +3771,10 @@ const server = app.listen(PORT, () => {
     setHaWsStatus('disconnected', 'Home Assistant access token is not configured');
     console.warn('HA_ACCESS_TOKEN is not set. Add it to backend/.env to use Home Assistant.');
   }
+});
+server.on('error', (error: NodeJS.ErrnoException) => {
+  console.error(`NEXA backend listener error on ${HOST}:${PORT}: ${error.code || error.name}: ${error.message}`);
+  process.exitCode = 1;
 });
 
 // WebSocket server for frontend clients.
