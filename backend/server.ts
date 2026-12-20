@@ -14,6 +14,26 @@ import {
   type ActivityRecord,
 } from './activityStore.js';
 import {
+  buildHaInventory,
+  emptyRegistrySnapshot,
+  isMotionEntity,
+  motionSensorsFromInventory,
+  type HaInventory,
+  type HaRegistrySnapshot,
+} from './haInventory.js';
+import {
+  parseBatteryHistoryPoints,
+  reconcileBatteryAlerts,
+  type BatteryAlertChange,
+  type BatteryAlertState,
+} from './batteryMonitor.js';
+import {
+  buildActivityReport,
+  isActivityRange,
+  isDetectionSensor,
+  resolveActivityBounds,
+} from './activityMonitor.js';
+import {
   AiError,
   chatCompletion,
   getAiSettings,
@@ -1267,7 +1287,12 @@ const ENTITY_PROJECTION_DOMAINS = new Set(['light', 'switch', 'sensor', 'binary_
 function projectEntityForUi(entity: any): {
   entity_id: string;
   state: string;
-  attributes: { friendly_name: string; room: string };
+  attributes: {
+    friendly_name: string;
+    room: string;
+    device_class: string;
+    unit_of_measurement: string;
+  };
 } {
   const entityId = typeof entity?.entity_id === 'string' ? entity.entity_id : '';
   return {
@@ -1276,6 +1301,11 @@ function projectEntityForUi(entity: any): {
     attributes: {
       friendly_name: entity?.attributes?.friendly_name || entityId,
       room: typeof entity?.attributes?.room === 'string' ? entity.attributes.room : '',
+      device_class: typeof entity?.attributes?.device_class === 'string' ? entity.attributes.device_class : '',
+      unit_of_measurement:
+        typeof entity?.attributes?.unit_of_measurement === 'string'
+          ? entity.attributes.unit_of_measurement
+          : '',
     },
   };
 }
@@ -1361,6 +1391,311 @@ let restStatus: HaRestStatus = 'disconnected';
 let restError = '';
 let restCheckedAt = 0;
 let restCheckPromise: Promise<void> | null = null;
+
+// Device, entity and area registry cache. Registries are fetched through the
+// existing authenticated HA WebSocket and refreshed on reconnect / TTL expiry.
+const HA_REGISTRY_TTL_MS = 30_000;
+const HA_REGISTRY_RETRY_MS = 15_000;
+const HA_REGISTRY_COMMAND_TIMEOUT_MS = 3500;
+const HA_REGISTRY_EVENT_TYPES = new Set([
+  'area_registry_updated',
+  'device_registry_updated',
+  'entity_registry_updated',
+]);
+let registryEventRefreshTimer: NodeJS.Timeout | null = null;
+
+let registryCache: { snapshot: HaRegistrySnapshot; at: number } = {
+  snapshot: emptyRegistrySnapshot(),
+  at: 0,
+};
+let registryRefreshing: Promise<HaRegistrySnapshot | null> | null = null;
+let registryLastFailureAt = 0;
+
+interface PendingHaCommand {
+  resolve: (value: any) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+const pendingHaCommands = new Map<number, PendingHaCommand>();
+
+function rejectPendingHaCommands(reason: string): void {
+  for (const [id, pending] of pendingHaCommands) {
+    clearTimeout(pending.timer);
+    pendingHaCommands.delete(id);
+    pending.reject(new Error(reason));
+  }
+}
+
+function hasRegistryData(snapshot: HaRegistrySnapshot): boolean {
+  return snapshot.devices.length > 0 || snapshot.entities.length > 0 || snapshot.areas.length > 0;
+}
+
+function sendHaWsCommand<T = any>(
+  type: string,
+  extra: Record<string, unknown> = {},
+  timeoutMs = HA_REGISTRY_COMMAND_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (!haWs || haWs.readyState !== WebSocket.OPEN || haWsStatus !== 'connected') {
+      reject(new Error('Home Assistant WebSocket is not connected'));
+      return;
+    }
+    const id = haMessageId++;
+    const timer = setTimeout(() => {
+      pendingHaCommands.delete(id);
+      reject(new Error(`Home Assistant WebSocket command timed out: ${type}`));
+    }, timeoutMs);
+    pendingHaCommands.set(id, {
+      resolve: (value: any) => resolve(value as T),
+      reject,
+      timer,
+    });
+    try {
+      haWs.send(JSON.stringify({ id, type, ...extra }));
+    } catch {
+      clearTimeout(timer);
+      pendingHaCommands.delete(id);
+      reject(new Error('Could not send Home Assistant WebSocket command'));
+    }
+  });
+}
+
+async function fetchRegistriesFromHa(): Promise<HaRegistrySnapshot> {
+  const [devices, entities, areas] = await Promise.all([
+    sendHaWsCommand<any[]>('config/device_registry/list'),
+    sendHaWsCommand<any[]>('config/entity_registry/list'),
+    sendHaWsCommand<any[]>('config/area_registry/list'),
+  ]);
+  return {
+    devices: Array.isArray(devices) ? devices : [],
+    entities: Array.isArray(entities) ? entities : [],
+    areas: Array.isArray(areas) ? areas : [],
+  };
+}
+
+async function refreshRegistryCache(force = false): Promise<HaRegistrySnapshot | null> {
+  const now = Date.now();
+  if (!force && registryCache.at > 0 && now - registryCache.at < HA_REGISTRY_TTL_MS) {
+    return registryCache.snapshot;
+  }
+  if (
+    !force &&
+    registryLastFailureAt > 0 &&
+    now - registryLastFailureAt < HA_REGISTRY_RETRY_MS
+  ) {
+    return hasRegistryData(registryCache.snapshot) ? registryCache.snapshot : null;
+  }
+  if (registryRefreshing) return registryRefreshing;
+
+  const refresh = (async (): Promise<HaRegistrySnapshot | null> => {
+    try {
+      const snapshot = await fetchRegistriesFromHa();
+      registryCache = { snapshot, at: Date.now() };
+      registryLastFailureAt = 0;
+      return snapshot;
+    } catch (error) {
+      registryLastFailureAt = Date.now();
+      console.warn(
+        'Could not refresh Home Assistant registries:',
+        error instanceof Error ? error.message : 'unknown error',
+      );
+      return hasRegistryData(registryCache.snapshot) ? registryCache.snapshot : null;
+    } finally {
+      registryRefreshing = null;
+    }
+  })();
+  registryRefreshing = refresh;
+  return refresh;
+}
+
+async function getRegistrySnapshot(): Promise<HaRegistrySnapshot> {
+  const snapshot = await refreshRegistryCache(false);
+  return snapshot || registryCache.snapshot;
+}
+
+// Resolve an entity's room from the Home Assistant Area registry (entity Area
+// first, then device Area, then any explicit room attribute). Entities without
+// an Area get an empty room; NEXA never invents an "Unassigned" room.
+function buildEntityRoomResolver(
+  snapshot: HaRegistrySnapshot,
+): (entity: any) => string {
+  const areas = new Map<string, string>();
+  for (const area of snapshot.areas || []) {
+    const id = typeof area?.area_id === 'string' ? area.area_id : typeof area?.id === 'string' ? area.id : '';
+    const name = typeof area?.name === 'string' ? area.name.trim() : '';
+    if (id && name) areas.set(id, name);
+  }
+  const entities = new Map<string, any>();
+  for (const reg of snapshot.entities || []) {
+    if (typeof reg?.entity_id === 'string') entities.set(reg.entity_id, reg);
+  }
+  const devices = new Map<string, any>();
+  for (const device of snapshot.devices || []) {
+    if (typeof device?.id === 'string') devices.set(device.id, device);
+  }
+  return (entity: any): string => {
+    const entityId = typeof entity?.entity_id === 'string' ? entity.entity_id : '';
+    const reg = entityId ? entities.get(entityId) : undefined;
+    const deviceId = typeof reg?.device_id === 'string' ? reg.device_id : '';
+    const device = deviceId ? devices.get(deviceId) : undefined;
+    const areaId =
+      (typeof reg?.area_id === 'string' && reg.area_id) ||
+      (typeof device?.area_id === 'string' && device.area_id) ||
+      '';
+    const mapped = areaId ? areas.get(areaId) || '' : '';
+    const attributeRoom =
+      typeof entity?.attributes?.room === 'string' ? entity.attributes.room.trim() : '';
+    return mapped || attributeRoom;
+  };
+}
+
+async function getHaInventory(forceRegistry = false): Promise<HaInventory> {
+  const [states, snapshot] = await Promise.all([
+    fetchFromHA('/api/states'),
+    forceRegistry
+      ? refreshRegistryCache(true).then((refreshed) => refreshed || registryCache.snapshot)
+      : getRegistrySnapshot(),
+  ]);
+  return buildHaInventory(Array.isArray(states) ? states : [], snapshot);
+}
+
+// Re-read Home Assistant registries when Home Assistant emits a registry
+// update event, then tell open NEXA pages to reload their inventory so new
+// Areas and device assignments appear without a manual refresh.
+function scheduleRegistryRefreshBroadcast(): void {
+  if (registryEventRefreshTimer) return;
+  registryEventRefreshTimer = setTimeout(() => {
+    registryEventRefreshTimer = null;
+    void refreshRegistryCache(true).then((snapshot) => {
+      if (!snapshot || !hasRegistryData(snapshot)) return;
+      broadcast({ type: 'inventory_updated' });
+      scheduleBatteryAlertEvaluation();
+    });
+  }, 250);
+}
+
+let haConfigCache: { timeZone: string; at: number } | null = null;
+
+async function getHaTimeZone(): Promise<string> {
+  if (haConfigCache && Date.now() - haConfigCache.at < 10 * 60_000) {
+    return haConfigCache.timeZone;
+  }
+  try {
+    const config = await fetchFromHA('/api/config');
+    const timeZone =
+      typeof config?.time_zone === 'string' && config.time_zone.trim()
+        ? config.time_zone.trim()
+        : Intl.DateTimeFormat().resolvedOptions().timeZone;
+    haConfigCache = { timeZone, at: Date.now() };
+    return timeZone;
+  } catch {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+}
+
+// ===== Battery monitoring =====
+// Alert state lives on the server so repeated WS state_changed events for an
+// unchanged alert band do not emit duplicate notifications. Notifications use
+// the existing Activity History event stream (recordActivityEvent/broadcast).
+const batteryAlertState = new Map<string, BatteryAlertState>();
+let batteryAlertsInitialized = false;
+let batteryEvaluationTimer: NodeJS.Timeout | null = null;
+let batteryEvaluationRunning: Promise<void> | null = null;
+let batteryEvaluationSilentPending = true;
+
+function formatBatteryPercent(value: number | null): string {
+  if (value === null) return '';
+  return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+}
+
+function seedBatteryAlerts(inventory: HaInventory): void {
+  if (batteryAlertsInitialized) return;
+  reconcileBatteryAlerts(batteryAlertState, inventory.batteryDevices, { silent: true });
+  batteryAlertsInitialized = true;
+}
+
+function applyBatteryAlertChanges(changes: BatteryAlertChange[]): void {
+  for (const change of changes) {
+    const device = change.device;
+    const percent = formatBatteryPercent(device.percentage);
+    const percentText = percent ? ` at ${percent}%` : '';
+    const entityId =
+      device.batteryEntityId || device.lowBatteryIndicator?.entityId || device.deviceId;
+    let description: string;
+    if (change.type === 'battery_critical') {
+      description = `${device.deviceName} battery is critical${percentText}`;
+    } else if (change.type === 'battery_low') {
+      description = `${device.deviceName} battery is low${percentText}`;
+    } else {
+      const recoveredText = percent ? ` to ${percent}%` : '';
+      description = `${device.deviceName} battery recovered${recoveredText}`;
+    }
+    recordActivityEvent({
+      type: change.type,
+      entityId,
+      entityName: device.deviceName,
+      room: device.room,
+      state: percent ? `${percent}%` : device.status,
+      description,
+    });
+  }
+}
+
+async function evaluateBatteryAlerts(silent = false): Promise<void> {
+  if (batteryEvaluationRunning) return batteryEvaluationRunning;
+  batteryEvaluationRunning = (async () => {
+    try {
+      const inventory = await getHaInventory();
+      if (!batteryAlertsInitialized) {
+        seedBatteryAlerts(inventory);
+        return;
+      }
+      const changes = reconcileBatteryAlerts(batteryAlertState, inventory.batteryDevices, {
+        silent,
+      });
+      applyBatteryAlertChanges(changes);
+    } catch (error) {
+      console.warn(
+        'Could not evaluate battery alerts:',
+        error instanceof Error ? error.message : 'unknown error',
+      );
+    } finally {
+      batteryEvaluationRunning = null;
+    }
+  })();
+  return batteryEvaluationRunning;
+}
+
+function scheduleBatteryAlertEvaluation(silent = false): void {
+  batteryEvaluationSilentPending = batteryEvaluationSilentPending && silent;
+  if (batteryEvaluationTimer) return;
+  batteryEvaluationTimer = setTimeout(() => {
+    batteryEvaluationTimer = null;
+    const shouldBeSilent = batteryEvaluationSilentPending;
+    batteryEvaluationSilentPending = true;
+    void evaluateBatteryAlerts(shouldBeSilent);
+  }, 400);
+}
+
+function isBatteryRelevantStateChange(
+  entityId: string,
+  entityType: string,
+  attributes: Record<string, any>,
+): boolean {
+  const deviceClass = String(attributes?.device_class || '').toLowerCase();
+  const id = entityId.toLowerCase();
+  if (entityType === 'sensor') {
+    if (deviceClass === 'battery' || deviceClass === 'voltage') {
+      return id.includes('battery') || id.includes('batt') || Object.prototype.hasOwnProperty.call(attributes, 'battery_voltage');
+    }
+    if (id.includes('battery') || id.includes('batt')) return true;
+  }
+  if (entityType === 'binary_sensor') {
+    if (deviceClass === 'battery' || deviceClass === 'low_battery') return true;
+    if (/low[_ ]?battery|battery[_ ]?low/.test(id)) return true;
+  }
+  return Object.prototype.hasOwnProperty.call(attributes, 'battery_voltage');
+}
 
 function broadcast(payload: unknown): void {
   const msg = JSON.stringify(payload);
@@ -1516,13 +1851,49 @@ function connectToHaWebSocket(): void {
       socket.send(
         JSON.stringify({ id: haMessageId++, type: 'subscribe_events', event_type: 'state_changed' }),
       );
+      for (const eventType of HA_REGISTRY_EVENT_TYPES) {
+        socket.send(
+          JSON.stringify({ id: haMessageId++, type: 'subscribe_events', event_type: eventType }),
+        );
+      }
       startHaPing(socket);
+      void refreshRegistryCache(true).then((snapshot) => {
+        if (snapshot && hasRegistryData(snapshot)) {
+          broadcast({ type: 'inventory_updated' });
+          scheduleBatteryAlertEvaluation(true);
+        }
+      });
       return;
     }
 
-    if (data.type === 'event' && data.event?.event_type === 'state_changed') {
-      handleStateChanged(data.event.data);
+    if (typeof data.id === 'number' && pendingHaCommands.has(data.id)) {
+      const pending = pendingHaCommands.get(data.id);
+      if (pending) {
+        pendingHaCommands.delete(data.id);
+        clearTimeout(pending.timer);
+        if (data.success === false) {
+          pending.reject(
+            new Error(
+              `Home Assistant WebSocket command failed: ${data.error?.message || data.error?.code || 'unknown error'}`,
+            ),
+          );
+        } else {
+          pending.resolve(data.result);
+        }
+      }
       return;
+    }
+
+    if (data.type === 'event') {
+      const eventType = data.event?.event_type;
+      if (eventType === 'state_changed') {
+        handleStateChanged(data.event.data);
+        return;
+      }
+      if (HA_REGISTRY_EVENT_TYPES.has(eventType)) {
+        scheduleRegistryRefreshBroadcast();
+        return;
+      }
     }
 
     if (data.type === 'pong') return;
@@ -1536,6 +1907,7 @@ function connectToHaWebSocket(): void {
     stopHaPing();
     if (haWs !== socket) return;
     haWs = null;
+    rejectPendingHaCommands('Home Assistant WebSocket disconnected');
     if (authenticated) {
       setHaWsStatus('disconnected', 'WebSocket closed - reconnecting');
     } else {
@@ -1553,8 +1925,10 @@ function handleStateChanged(payload: any): void {
   const newStateStr = new_state.state ?? 'unknown';
   if (oldStateStr === newStateStr) return;
 
-  const entityType = String(entity_id).split('.')[0];
+  const entityType = String(entity_id).split('.')[0] || '';
   const attributes = new_state.attributes || {};
+  const batteryRelevant = isBatteryRelevantStateChange(String(entity_id), entityType, attributes);
+  if (batteryRelevant) scheduleBatteryAlertEvaluation();
   const friendlyName = attributes.friendly_name || entity_id;
   const room = attributes.room || '';
   const timestamp = new Date().toISOString();
@@ -1576,7 +1950,7 @@ function handleStateChanged(payload: any): void {
   const wasUnavailable = oldStateStr === 'unavailable' || oldStateStr === 'unknown';
 
   if (unavailable && !wasUnavailable) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName);
+    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     recordActivityEvent({
       type: 'device_unavailable',
       entityId: entity_id,
@@ -1589,7 +1963,7 @@ function handleStateChanged(payload: any): void {
   }
 
   if (!unavailable && wasUnavailable) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName);
+    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     recordActivityEvent({
       type: 'device_available',
       entityId: entity_id,
@@ -1600,8 +1974,8 @@ function handleStateChanged(payload: any): void {
     });
   }
 
-  if (entityType === 'binary_sensor' && String(entity_id).includes('motion')) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName);
+  if (entityType === 'binary_sensor' && isMotionEntity(entity_id, attributes)) {
+    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     if (newStateStr === 'on') {
       recordActivityEvent({
         type: 'motion_detected',
@@ -1634,7 +2008,7 @@ function handleStateChanged(payload: any): void {
         description: `${friendlyName} turned ${newStateStr === 'on' ? 'ON' : 'OFF'}`,
       });
 
-      void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName);
+      void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
       checkLightTimers(entity_id, newStateStr);
     }
   }
@@ -1721,6 +2095,7 @@ async function evaluateAutomationTriggers(
   newState: string,
   oldState: string,
   entityName: string,
+  attributes: Record<string, any> | null = null,
 ): Promise<void> {
   const triggerTypes: TriggerType[] = [];
   const nowUnavailable = newState === 'unavailable' || newState === 'unknown';
@@ -1730,7 +2105,7 @@ async function evaluateAutomationTriggers(
   if (nowUnavailable && !wasUnavailable) triggerTypes.push('device_unavailable');
   if (!nowUnavailable && wasUnavailable) triggerTypes.push('device_available');
 
-  if (domain === 'binary_sensor' && entityId.includes('motion')) {
+  if (domain === 'binary_sensor' && isMotionEntity(entityId, attributes)) {
     if (newState === 'on') triggerTypes.push('motion_detected');
     if (newState === 'off') triggerTypes.push('motion_cleared');
   }
@@ -2271,7 +2646,11 @@ app.post('/api/ha/reconnect', async (_req: Request, res: Response) => {
 // Get all HA entities
 app.get('/api/ha/entities', requireHaConfig, async (_req: Request, res: Response) => {
   try {
-    const entities = await fetchFromHA('/api/states');
+    const [entities, snapshot] = await Promise.all([
+      fetchFromHA('/api/states'),
+      getRegistrySnapshot(),
+    ]);
+    const roomFor = buildEntityRoomResolver(snapshot);
     // Only expose the safe fields the UI needs and only for domains the UI
     // consumes; other entity types stay server-side.
     const projected = entities
@@ -2280,7 +2659,13 @@ app.get('/api/ha/entities', requireHaConfig, async (_req: Request, res: Response
         const domain = entityId.split('.')[0] || '';
         return ENTITY_PROJECTION_DOMAINS.has(domain);
       })
-      .map(projectEntityForUi);
+      .map((entity: any) => {
+        const projectedEntity = projectEntityForUi(entity);
+        return {
+          ...projectedEntity,
+          attributes: { ...projectedEntity.attributes, room: roomFor(entity) },
+        };
+      });
     res.json({ success: true, entities: projected, count: projected.length });
   } catch (error: any) {
     sendServerError(res, 'Error fetching HA entities', error);
@@ -2290,7 +2675,11 @@ app.get('/api/ha/entities', requireHaConfig, async (_req: Request, res: Response
 // Get lights from HA
 app.get('/api/ha/lights', requireHaConfig, async (req: Request, res: Response) => {
   try {
-    const entities = await fetchFromHA('/api/states');
+    const [entities, snapshot] = await Promise.all([
+      fetchFromHA('/api/states'),
+      getRegistrySnapshot(),
+    ]);
+    const roomFor = buildEntityRoomResolver(snapshot);
     const lights = entities.filter((entity: any) => 
       entity.entity_id && entity.entity_id.startsWith('light.')
     );
@@ -2298,7 +2687,7 @@ app.get('/api/ha/lights', requireHaConfig, async (req: Request, res: Response) =
     const formattedLights = lights.map((entity: any) => ({
       id: entity.entity_id,
       name: entity.attributes.friendly_name || entity.entity_id,
-      room: entity.attributes.room || '',
+      room: roomFor(entity),
       state: entity.state,
       available: entity.state !== 'unavailable',
       brightness: entity.attributes.brightness,
@@ -2316,28 +2705,183 @@ app.get('/api/ha/lights', requireHaConfig, async (req: Request, res: Response) =
   }
 });
 
-// Get motion sensors from HA
+// Get motion sensors from HA (category + device-class based, legacy shape kept)
 app.get('/api/ha/motion-sensors', requireHaConfig, async (req: Request, res: Response) => {
   try {
-    const entities = await fetchFromHA('/api/states');
-    const sensors = entities.filter((entity: any) => 
-      entity.entity_id && entity.entity_id.startsWith('binary_sensor.') && 
-      entity.entity_id.includes('motion')
-    );
-
-    const formattedSensors = sensors.map((entity: any) => ({
-      id: entity.entity_id,
-      name: entity.attributes.friendly_name || entity.entity_id,
-      room: entity.attributes.room || '',
-      motionDetected: entity.state === 'on' || entity.attributes.is_motion_detected === true,
-      unavailable: entity.state === 'unavailable',
-      lastDetected: entity.attributes.last_motion_detected || null,
-      lastUpdate: entity.last_changed || entity.last_updated || null,
-    }));
-
+    const inventory = await getHaInventory();
+    const formattedSensors = motionSensorsFromInventory(inventory);
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, sensors: formattedSensors });
   } catch (error: any) {
     sendServerError(res, 'Error fetching motion sensors', error);
+  }
+});
+
+// Complete sensor discovery (active states + disabled registry entities)
+app.get('/api/ha/sensors', requireHaConfig, async (req: Request, res: Response) => {
+  try {
+    const inventory = await getHaInventory(req.query.refresh === '1');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      generatedAt: inventory.generatedAt,
+      sensors: inventory.sensors,
+      counts: inventory.counts,
+      batterySummary: inventory.batterySummary,
+      batteryThresholds: inventory.batteryThresholds,
+      registryAvailable: hasRegistryData(registryCache.snapshot),
+    });
+  } catch (error: any) {
+    sendServerError(res, 'Error fetching HA sensors', error);
+  }
+});
+
+// Complete device discovery from the HA device, entity and area registries
+app.get('/api/ha/devices', requireHaConfig, async (req: Request, res: Response) => {
+  try {
+    const inventory = await getHaInventory(req.query.refresh === '1');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      generatedAt: inventory.generatedAt,
+      devices: inventory.devices,
+      counts: inventory.counts,
+      batterySummary: inventory.batterySummary,
+      batteryThresholds: inventory.batteryThresholds,
+      registryAvailable: hasRegistryData(registryCache.snapshot),
+    });
+  } catch (error: any) {
+    sendServerError(res, 'Error fetching HA devices', error);
+  }
+});
+
+// Real battery monitoring inventory from Home Assistant.
+app.get('/api/ha/batteries', requireHaConfig, async (req: Request, res: Response) => {
+  try {
+    const inventory = await getHaInventory(req.query.refresh === '1');
+    seedBatteryAlerts(inventory);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      generatedAt: inventory.generatedAt,
+      devices: inventory.batteryDevices,
+      summary: inventory.batterySummary,
+      thresholds: inventory.batteryThresholds,
+      registryAvailable: hasRegistryData(registryCache.snapshot),
+    });
+  } catch (error: any) {
+    sendServerError(res, 'Error fetching battery data', error);
+  }
+});
+
+// Most Used & Detected activity statistics from real Home Assistant Recorder
+// history. Only meaningful inactive -> active transitions are counted. If
+// history is unavailable, the endpoint returns available:false and no counts.
+app.get('/api/ha/activity', requireHaConfig, async (req: Request, res: Response) => {
+  const rawRange = typeof req.query.range === 'string' ? req.query.range : 'today';
+  if (!isActivityRange(rawRange)) {
+    return res.status(400).json({ success: false, error: 'Invalid activity range' });
+  }
+  const range = rawRange;
+  try {
+    const [inventory, timeZone] = await Promise.all([getHaInventory(), getHaTimeZone()]);
+    const now = new Date();
+    const bounds = resolveActivityBounds(range, now, timeZone);
+    const detectionSensors = inventory.sensors.filter(isDetectionSensor);
+    const entityIds = detectionSensors.map((sensor) => sensor.entityId);
+
+    let historyPayload: unknown = null;
+    let historyAvailable = true;
+    if (entityIds.length > 0) {
+      const query = `filter_entity_id=${encodeURIComponent(entityIds.join(','))}&end_time=${encodeURIComponent(bounds.end.toISOString())}&minimal_response`;
+      const path = `/api/history/period/${encodeURIComponent(bounds.start.toISOString())}?${query}`;
+      try {
+        historyPayload = await fetchFromHA(path);
+      } catch (error) {
+        historyAvailable = false;
+        console.warn(
+          'Activity history request failed:',
+          error instanceof Error ? error.message : 'unknown error',
+        );
+      }
+    } else {
+      historyAvailable = false;
+    }
+
+    const report = buildActivityReport(inventory, historyPayload, {
+      range,
+      bounds,
+      historyAvailable,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      generatedAt: new Date().toISOString(),
+      rangeStart: bounds.start.toISOString(),
+      rangeEnd: bounds.end.toISOString(),
+      source: 'home_assistant_history',
+      timeZone,
+      ...report,
+    });
+  } catch (error: any) {
+    return sendServerError(res, 'Error fetching activity history', error);
+  }
+});
+
+// Real Home Assistant history for one battery percentage entity. Only points
+// returned by Home Assistant are sent; unsupported history returns an empty list.
+app.get('/api/ha/batteries/:entityId/history', requireHaConfig, async (req: Request, res: Response) => {
+  const entityId = typeof req.params.entityId === 'string' ? req.params.entityId : '';
+  if (!/^sensor\.[a-z0-9_]+$/.test(entityId)) {
+    return res.status(400).json({ success: false, error: 'Invalid battery entity id' });
+  }
+  const rawHours = typeof req.query.hours === 'string' ? req.query.hours : '24';
+  if (!/^\d+$/.test(rawHours)) {
+    return res.status(400).json({ success: false, error: 'Invalid history range' });
+  }
+  const hours = Math.min(168, Math.max(1, Number.parseInt(rawHours, 10)));
+  try {
+    const inventory = await getHaInventory();
+    const batteryDevice = inventory.batteryDevices.find(
+      (device) => device.batteryEntityId === entityId,
+    );
+    if (!batteryDevice) {
+      return res.status(404).json({ success: false, error: 'Battery entity not found' });
+    }
+    const start = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+    const path = `/api/history/period/${encodeURIComponent(start)}?filter_entity_id=${encodeURIComponent(entityId)}&minimal_response`;
+    let historyPayload: unknown = [];
+    let historyAvailableFromHa = true;
+    let message: string | undefined;
+    try {
+      historyPayload = await fetchFromHA(path);
+    } catch (error) {
+      historyAvailableFromHa = false;
+      message = 'Battery history is not available from Home Assistant.';
+      console.warn(
+        'Battery history request failed:',
+        error instanceof Error ? error.message : 'unknown error',
+      );
+    }
+    const points = historyAvailableFromHa ? parseBatteryHistoryPoints(historyPayload) : [];
+    const available = historyAvailableFromHa && points.some((point) => point.percentage !== null);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      entityId,
+      deviceId: batteryDevice.deviceId,
+      deviceName: batteryDevice.deviceName,
+      room: batteryDevice.room,
+      hours,
+      available,
+      points,
+      currentPercentage: batteryDevice.percentage,
+      lastUpdated: batteryDevice.lastUpdated,
+      fetchedAt: new Date().toISOString(),
+      ...(message ? { message } : {}),
+    });
+  } catch (error: any) {
+    return sendServerError(res, 'Error fetching battery history', error);
   }
 });
 
@@ -2444,9 +2988,8 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
     const states = await fetchFromHA('/api/states');
     const isUnavailable = (state: any) => state.state === 'unavailable' || state.state === 'unknown';
     const lights = states.filter((state: any) => state.entity_id?.startsWith('light.'));
-    const motionSensors = states.filter(
-      (state: any) =>
-        state.entity_id?.startsWith('binary_sensor.') && state.entity_id.includes('motion'),
+    const motionSensors = states.filter((state: any) =>
+      isMotionEntity(String(state.entity_id || ''), state.attributes || {}),
     );
     const deviceDomains = new Set([
       'light',
@@ -2462,6 +3005,24 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
       deviceDomains.has(String(state.entity_id).split('.')[0] ?? ''),
     );
 
+    // Trigger a cached registry refresh, then use real device-registry counts
+    // when available. Falls back to state-domain counts if registries are not ready.
+    void refreshRegistryCache(false);
+    let deviceSummary = {
+      total: devices.length,
+      available: devices.filter((device: any) => !isUnavailable(device)).length,
+      unavailable: devices.filter(isUnavailable).length,
+    };
+    if (hasRegistryData(registryCache.snapshot)) {
+      const inventory = buildHaInventory(states, registryCache.snapshot);
+      deviceSummary = {
+        total: inventory.counts.devices,
+        available: inventory.counts.availableDevices,
+        unavailable: inventory.counts.unavailableDevices,
+      };
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       success: true,
       summary: {
@@ -2477,11 +3038,7 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
           clear: motionSensors.filter((sensor: any) => sensor.state === 'off').length,
           unavailable: motionSensors.filter(isUnavailable).length,
         },
-        devices: {
-          total: devices.length,
-          available: devices.filter((device: any) => !isUnavailable(device)).length,
-          unavailable: devices.filter(isUnavailable).length,
-        },
+        devices: deviceSummary,
         lastSync,
         generatedAt: new Date().toISOString(),
       },
@@ -3176,7 +3733,9 @@ async function buildHomeSnapshot() {
 
   const motion = states
     .filter(
-      (state: any) => domainOf(state) === 'binary_sensor' && state.entity_id.includes('motion'),
+      (state: any) =>
+        domainOf(state) === 'binary_sensor' &&
+        isMotionEntity(state.entity_id, state.attributes || {}),
     )
     .map((state: any) => ({
       entity_id: state.entity_id,

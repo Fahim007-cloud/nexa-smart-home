@@ -7,6 +7,11 @@ export function useSystemStatus(intervalMs = 5000) {
   const [retrying, setRetrying] = useState(false);
 
   const load = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setStatus(null);
+      setLoading(false);
+      return;
+    }
     const next = await haClient.getSystemStatus();
     setStatus(next);
     setLoading(false);
@@ -16,11 +21,29 @@ export function useSystemStatus(intervalMs = 5000) {
     let active = true;
 
     const tick = async () => {
+      if (!active) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setStatus(null);
+        setLoading(false);
+        return;
+      }
       const next = await haClient.getSystemStatus();
       if (!active) return;
       setStatus(next);
       setLoading(false);
     };
+
+    const handleOnline = () => {
+      void tick();
+    };
+    const handleOffline = () => {
+      if (!active) return;
+      setStatus(null);
+      setLoading(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     void tick();
     const id = setInterval(() => {
@@ -30,10 +53,16 @@ export function useSystemStatus(intervalMs = 5000) {
     return () => {
       active = false;
       clearInterval(id);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
   }, [intervalMs]);
 
   const retry = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setStatus(null);
+      return;
+    }
     setRetrying(true);
     await haClient.reconnectHa();
     const next = await haClient.getSystemStatus();

@@ -13,6 +13,209 @@ export interface LightState {
   lastChanged?: string | null;
 }
 
+export type InventoryAvailability = 'available' | 'unavailable' | 'unknown' | 'disabled';
+export type BatteryAvailability = InventoryAvailability;
+export type BatteryStatus = 'good' | 'medium' | 'low' | 'critical' | 'unavailable';
+export type BatteryInfoType = 'percentage' | 'voltage_only' | 'low_battery_indicator' | 'unavailable';
+
+export interface BatteryThresholds {
+  goodMin: number;
+  mediumMin: number;
+  lowMin: number;
+}
+
+export const DEFAULT_BATTERY_THRESHOLDS: BatteryThresholds = {
+  goodMin: 70,
+  mediumMin: 30,
+  lowMin: 10,
+};
+
+export interface BatteryVoltage {
+  value: number;
+  unit: string;
+  entityId: string | null;
+  source: 'entity' | 'attribute';
+  attributeName: string | null;
+  lastUpdated: string | null;
+}
+
+export interface LowBatteryIndicator {
+  entityId: string;
+  state: string;
+  active: boolean;
+  availability: BatteryAvailability;
+  source: 'entity' | 'attribute';
+  lastUpdated: string | null;
+}
+
+export interface BatteryDeviceInfo {
+  status: BatteryStatus;
+  infoType: BatteryInfoType;
+  percentage: number | null;
+  rawPercentage: string | null;
+  hasBatteryPercentage: boolean;
+  batteryEntityId: string | null;
+  batteryEntityName: string | null;
+  batteryEntityAvailability: BatteryAvailability | null;
+  batteryEntityDisabled: boolean;
+  voltageEntityId: string | null;
+  voltage: BatteryVoltage | null;
+  lowBatteryIndicator: LowBatteryIndicator | null;
+  lastUpdated: string | null;
+}
+
+export interface BatteryDevice extends BatteryDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  room: string;
+  areaId: string | null;
+  manufacturer: string;
+  model: string;
+  integration: string;
+  firmware: string;
+  deviceAvailability: BatteryAvailability;
+  isCoordinator: boolean;
+}
+
+export interface BatterySummary {
+  totalBatteryPowered: number;
+  withPercentageEntity: number;
+  withPercentageValue: number;
+  voltageOnly: number;
+  withLowBatteryIndicator: number;
+  unavailableBatteryInfo: number;
+  withoutBatteryInfo: number;
+  good: number;
+  medium: number;
+  low: number;
+  critical: number;
+  unavailable: number;
+  thresholds: BatteryThresholds;
+}
+
+export interface BatteryResponse {
+  success: boolean;
+  generatedAt: string;
+  devices: BatteryDevice[];
+  summary: BatterySummary;
+  thresholds: BatteryThresholds;
+  registryAvailable: boolean;
+}
+
+export interface BatteryHistoryPoint {
+  timestamp: string;
+  state: string;
+  percentage: number | null;
+}
+
+export interface BatteryHistoryResponse {
+  success: boolean;
+  entityId: string;
+  deviceId: string;
+  deviceName: string;
+  room: string;
+  hours: number;
+  available: boolean;
+  points: BatteryHistoryPoint[];
+  currentPercentage: number | null;
+  lastUpdated: string | null;
+  fetchedAt: string;
+  message?: string;
+}
+
+export type ActivityRange = 'today' | '7d' | '30d';
+export type ActivityKind = 'motion' | 'door_window';
+export type ActivityDeviceCurrentState = 'active' | 'inactive' | 'unavailable' | 'unknown';
+
+export interface ActivitySensorStat {
+  entityId: string;
+  name: string;
+  deviceId: string | null;
+  deviceName: string;
+  room: string;
+  areaId: string | null;
+  category: SensorCategory;
+  deviceClass: string | null;
+  kind: ActivityKind;
+  unit: string | null;
+  platform: string;
+  availability: InventoryAvailability;
+  available: boolean;
+  currentState: string | null;
+  lastChanged: string | null;
+  detectionCount: number;
+  lastDetectedAt: string | null;
+  batteryPercentage: number | null;
+  batteryStatus: BatteryStatus | null;
+  batteryInfoType: BatteryInfoType | null;
+  batteryEntityId: string | null;
+  batteryVoltage: BatteryVoltage | null;
+  lowBatteryIndicator: LowBatteryIndicator | null;
+}
+
+export interface ActivityDeviceStat {
+  deviceId: string;
+  deviceName: string;
+  room: string;
+  areaId: string | null;
+  integration: string;
+  availability: InventoryAvailability;
+  currentState: ActivityDeviceCurrentState;
+  detectionCount: number;
+  lastDetectedAt: string | null;
+  sensors: ActivitySensorStat[];
+  batteryPercentage: number | null;
+  batteryStatus: BatteryStatus | null;
+  batteryInfoType: BatteryInfoType | null;
+  batteryEntityId: string | null;
+  batteryVoltage: BatteryVoltage | null;
+  lowBatteryIndicator: LowBatteryIndicator | null;
+  batteryLastUpdated: string | null;
+}
+
+export interface ActivitySummary {
+  motionDetections: number;
+  doorWindowOpenings: number;
+  activeDevices: number;
+  devicesTracked: number;
+  motionSensorsTracked: number;
+  doorWindowSensorsTracked: number;
+}
+
+export interface ActivityResponse {
+  success: boolean;
+  generatedAt: string;
+  range: ActivityRange;
+  rangeStart: string;
+  rangeEnd: string;
+  source: string;
+  timeZone?: string;
+  available: boolean;
+  message?: string;
+  summary: ActivitySummary | null;
+  motionSensors: ActivitySensorStat[];
+  doorWindowSensors: ActivitySensorStat[];
+  devices: ActivityDeviceStat[];
+}
+
+export type SensorCategory =
+  | 'door_window'
+  | 'motion_occupancy'
+  | 'temperature'
+  | 'humidity'
+  | 'battery'
+  | 'energy_power'
+  | 'smoke_safety'
+  | 'water_leak'
+  | 'other';
+
+export interface SensorReading {
+  value: string;
+  numeric: number | null;
+  unit: string;
+  entityId: string;
+}
+
 export interface MotionSensorState {
   id: string;
   name: string;
@@ -21,6 +224,136 @@ export interface MotionSensorState {
   unavailable?: boolean;
   lastDetected?: string | null;
   lastUpdate?: string | null;
+  availability?: InventoryAvailability;
+  hidden?: boolean;
+  deviceClass?: string | null;
+  deviceId?: string | null;
+  deviceName?: string;
+  battery?: SensorReading | null;
+  signal?: SensorReading | null;
+  lqi?: SensorReading | null;
+  lastChanged?: string | null;
+  lastUpdated?: string | null;
+}
+
+export interface SensorInventoryItem {
+  entityId: string;
+  name: string;
+  domain: 'sensor' | 'binary_sensor';
+  state: string | null;
+  deviceClass: string | null;
+  unit: string | null;
+  category: SensorCategory;
+  categoryLabel: string;
+  availability: InventoryAvailability;
+  available: boolean;
+  unavailable: boolean;
+  disabled: boolean;
+  hidden: boolean;
+  disabledBy: string | null;
+  hiddenBy: string | null;
+  entityCategory: string | null;
+  platform: string;
+  deviceId: string | null;
+  deviceName: string;
+  manufacturer: string;
+  model: string;
+  room: string;
+  areaId: string | null;
+  lastChanged: string | null;
+  lastUpdated: string | null;
+  lastDetected: string | null;
+  battery: SensorReading | null;
+  batteryStatus: BatteryStatus | null;
+  batteryInfoType: BatteryInfoType | null;
+  batteryVoltage: BatteryVoltage | null;
+  lowBatteryIndicator: LowBatteryIndicator | null;
+  signal: SensorReading | null;
+  lqi: SensorReading | null;
+}
+
+export interface DeviceEntityItem {
+  entityId: string;
+  name: string;
+  domain: string;
+  state: string | null;
+  deviceClass: string | null;
+  unit: string | null;
+  category: SensorCategory | null;
+  availability: InventoryAvailability;
+  available: boolean;
+  disabled: boolean;
+  hidden: boolean;
+  lastChanged: string | null;
+  lastUpdated: string | null;
+}
+
+export interface DiscoveredDevice {
+  id: string;
+  name: string;
+  manufacturer: string;
+  model: string;
+  modelId: string;
+  integration: string;
+  room: string;
+  areaId: string | null;
+  availability: InventoryAvailability;
+  available: boolean;
+  unavailable: boolean;
+  disabled: boolean;
+  isCoordinator: boolean;
+  entryType: string;
+  firmware: string;
+  hardware: string;
+  serialNumber: string;
+  lastUpdated: string | null;
+  entityCount: number;
+  sensorCount: number;
+  battery: BatteryDeviceInfo | null;
+  entities: DeviceEntityItem[];
+}
+
+export interface InventoryCounts {
+  haStates: number;
+  haSensorStates: number;
+  haBinarySensorStates: number;
+  registryEntities: number;
+  devices: number;
+  availableDevices: number;
+  unavailableDevices: number;
+  coordinators: number;
+  totalSensors: number;
+  activeSensors: number;
+  availableSensors: number;
+  unavailableSensors: number;
+  unknownSensors: number;
+  disabledSensors: number;
+  hiddenSensors: number;
+  sensorEntities: number;
+  binarySensorEntities: number;
+  coordinatorSensorEntitiesExcluded: number;
+  byCategory: Record<SensorCategory, number>;
+  byCategoryAll: Record<SensorCategory, number>;
+}
+
+export interface SensorInventoryResponse {
+  success: boolean;
+  generatedAt: string;
+  sensors: SensorInventoryItem[];
+  counts: InventoryCounts;
+  batterySummary?: BatterySummary;
+  batteryThresholds?: BatteryThresholds;
+  registryAvailable: boolean;
+}
+
+export interface DeviceInventoryResponse {
+  success: boolean;
+  generatedAt: string;
+  devices: DiscoveredDevice[];
+  counts: InventoryCounts;
+  batterySummary?: BatterySummary;
+  batteryThresholds?: BatteryThresholds;
+  registryAvailable: boolean;
 }
 
 export interface Room {
@@ -47,6 +380,8 @@ export interface HaEntity {
     rgb_color?: number[];
     is_motion_detected?: boolean;
     last_motion_detected?: string;
+    device_class?: string;
+    unit_of_measurement?: string;
   };
 }
 
@@ -57,6 +392,9 @@ export type ActivityType =
   | 'light_off'
   | 'device_unavailable'
   | 'device_available'
+  | 'battery_low'
+  | 'battery_critical'
+  | 'battery_recovered'
   | 'system';
 
 export interface ActivityEvent {
@@ -362,6 +700,7 @@ type TimerListener = (data: {
 }) => void;
 
 type ConnectionListener = (connected: boolean) => void;
+type InventoryUpdateListener = () => void;
 
 export class HaApiClient {
   private baseUrl: string;
@@ -383,6 +722,7 @@ export class HaApiClient {
   private automationUpdateListeners: Set<() => void> = new Set();
   private overrideListeners: Set<(overrides: ManualOverride[]) => void> = new Set();
   private scheduleUpdateListeners: Set<(schedules: Schedule[]) => void> = new Set();
+  private inventoryUpdateListeners: Set<InventoryUpdateListener> = new Set();
 
   // Last known real data (never replaced with demo data)
   private lightsCache: LightState[] = [];
@@ -476,6 +816,9 @@ export class HaApiClient {
               break;
             case 'schedules_updated':
               this.scheduleUpdateListeners.forEach((cb) => cb(data.schedules || []));
+              break;
+            case 'inventory_updated':
+              this.inventoryUpdateListeners.forEach((cb) => cb());
               break;
             case 'initial_activity':
             case 'connection_status':
@@ -582,6 +925,11 @@ export class HaApiClient {
     return () => this.scheduleUpdateListeners.delete(listener);
   }
 
+  onInventoryUpdate(listener: InventoryUpdateListener) {
+    this.inventoryUpdateListeners.add(listener);
+    return () => this.inventoryUpdateListeners.delete(listener);
+  }
+
   // API methods
   async getStatus(): Promise<{ connected: boolean; lastUpdate: string; error?: string }> {
     try {
@@ -655,6 +1003,60 @@ export class HaApiClient {
       console.error('Error fetching motion sensors:', error);
       return this.sensorsCache;
     }
+  }
+
+  async getSensors(forceRefresh = false): Promise<SensorInventoryResponse> {
+    const suffix = forceRefresh ? '?refresh=1' : '';
+    const response = await authFetch(`${this.baseUrl}/api/ha/sensors${suffix}`, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.sensors) {
+      throw new Error(data?.error || 'Failed to fetch sensors');
+    }
+    return data as SensorInventoryResponse;
+  }
+
+  async getDevices(forceRefresh = false): Promise<DeviceInventoryResponse> {
+    const suffix = forceRefresh ? '?refresh=1' : '';
+    const response = await authFetch(`${this.baseUrl}/api/ha/devices${suffix}`, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.devices) {
+      throw new Error(data?.error || 'Failed to fetch devices');
+    }
+    return data as DeviceInventoryResponse;
+  }
+
+  async getBatteries(forceRefresh = false): Promise<BatteryResponse> {
+    const suffix = forceRefresh ? '?refresh=1' : '';
+    const response = await authFetch(`${this.baseUrl}/api/ha/batteries${suffix}`, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.devices) {
+      throw new Error(data?.error || 'Failed to fetch battery data');
+    }
+    return data as BatteryResponse;
+  }
+
+  async getActivity(range: ActivityRange = 'today'): Promise<ActivityResponse> {
+    const response = await authFetch(
+      `${this.baseUrl}/api/ha/activity?range=${encodeURIComponent(range)}`,
+      { cache: 'no-store' },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data || typeof data.available !== 'boolean') {
+      throw new Error(data?.error || 'Failed to fetch activity history');
+    }
+    return data as ActivityResponse;
+  }
+
+  async getBatteryHistory(entityId: string, hours = 24): Promise<BatteryHistoryResponse> {
+    const response = await authFetch(
+      `${this.baseUrl}/api/ha/batteries/${encodeURIComponent(entityId)}/history?hours=${encodeURIComponent(String(hours))}`,
+      { cache: 'no-store' },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !Array.isArray(data?.points)) {
+      throw new Error(data?.error || 'Failed to fetch battery history');
+    }
+    return data as BatteryHistoryResponse;
   }
 
   async getRooms(): Promise<Room[]> {
@@ -1013,6 +1415,29 @@ export const getLights = async (): Promise<LightState[]> => {
 
 export const getMotionSensors = async (): Promise<MotionSensorState[]> => {
   return haClient.getMotionSensors();
+};
+
+export const getSensors = async (forceRefresh = false): Promise<SensorInventoryResponse> => {
+  return haClient.getSensors(forceRefresh);
+};
+
+export const getDevices = async (forceRefresh = false): Promise<DeviceInventoryResponse> => {
+  return haClient.getDevices(forceRefresh);
+};
+
+export const getBatteries = async (forceRefresh = false): Promise<BatteryResponse> => {
+  return haClient.getBatteries(forceRefresh);
+};
+
+export const getActivity = async (range: ActivityRange = 'today'): Promise<ActivityResponse> => {
+  return haClient.getActivity(range);
+};
+
+export const getBatteryHistory = async (
+  entityId: string,
+  hours = 24,
+): Promise<BatteryHistoryResponse> => {
+  return haClient.getBatteryHistory(entityId, hours);
 };
 
 export const getRooms = async (): Promise<Room[]> => {

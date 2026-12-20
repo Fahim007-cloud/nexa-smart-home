@@ -8,6 +8,9 @@ export type ActivityType =
   | 'light_off'
   | 'device_unavailable'
   | 'device_available'
+  | 'battery_low'
+  | 'battery_critical'
+  | 'battery_recovered'
   | 'system';
 
 export interface ActivityRecord {

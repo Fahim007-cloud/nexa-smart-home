@@ -1,6 +1,13 @@
 import React from 'react';
-import { Lock, Mail, ShieldCheck, Loader2, KeyRound } from 'lucide-react';
+import { Activity, KeyRound, Lightbulb, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { clearMfaChallenge, login, verifyMfaCode } from '../services/authService';
+import { Alert, Button, NexaLogo } from '../components/ui';
+
+const highlights = [
+  { icon: Lightbulb, title: 'Lighting, refined', copy: 'Control every room from one calm surface.' },
+  { icon: Activity, title: 'Live awareness', copy: 'Motion and sensor states update in real time.' },
+  { icon: ShieldCheck, title: 'Private by design', copy: 'Protected by secure admin authentication.' },
+];
 
 export const Login: React.FC = () => {
   const [step, setStep] = React.useState<'password' | 'mfa'>('password');
@@ -73,158 +80,247 @@ export const Login: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-purple-50 px-4">
-      <div className="w-full max-w-md">
-        <div className="flex flex-col items-center mb-6">
-          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-600 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-200 mb-3">
-            <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-            </svg>
-          </div>
-          <h1 className="text-2xl font-bold text-gray-900">NEXA Smart Home</h1>
-          <p className="text-sm text-gray-500 mt-1">{step === 'mfa' ? 'Two-factor verification' : 'Admin sign in'}</p>
-        </div>
+    <div className="relative min-h-[100dvh] overflow-hidden bg-nexa-black text-white">
+      <div className="login-grid pointer-events-none absolute inset-0 opacity-70" aria-hidden="true" />
+      <div
+        className="pointer-events-none absolute -left-40 top-1/4 h-[34rem] w-[34rem] rounded-full bg-nexa-gold/10 blur-[130px]"
+        aria-hidden="true"
+      />
+      <div
+        className="pointer-events-none absolute -right-32 bottom-0 h-[28rem] w-[28rem] rounded-full bg-white/[0.04] blur-[120px]"
+        aria-hidden="true"
+      />
 
-        {step === 'password' ? (
-          <form
-            onSubmit={handleSubmit}
-            className="bg-white/80 backdrop-blur-xl rounded-3xl border border-white/70 shadow-xl shadow-indigo-100/60 p-6 sm:p-8 space-y-5"
-          >
-            <div>
-              <label htmlFor="login-email" className="block text-sm font-medium text-gray-700 mb-1.5">
-                Email
-              </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  id="login-email"
-                  type="email"
-                  autoComplete="username"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  placeholder="admin@nexa.local"
-                  className="w-full rounded-xl border border-gray-200 bg-white/90 pl-10 pr-3.5 py-2.5 text-sm text-gray-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition"
-                  disabled={submitting}
-                />
-              </div>
-            </div>
+      <div className="relative mx-auto grid min-h-[100dvh] w-full max-w-[1440px] lg:grid-cols-[1.05fr_0.95fr]">
+        <section className="relative hidden flex-col justify-between overflow-hidden px-10 py-10 lg:flex xl:px-16 xl:py-12">
+          <NexaLogo />
 
-            <div>
-              <label htmlFor="login-password" className="block text-sm font-medium text-gray-700 mb-1.5">
-                Password
-              </label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  id="login-password"
-                  type="password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  placeholder="Enter your password"
-                  className="w-full rounded-xl border border-gray-200 bg-white/90 pl-10 pr-3.5 py-2.5 text-sm text-gray-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition"
-                  disabled={submitting}
-                />
-              </div>
-            </div>
-
-            {error && (
-              <div
-                role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
-              >
-                {error}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-200 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-60 disabled:cursor-not-allowed transition"
-            >
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-              {submitting ? 'Signing in...' : 'Sign in'}
-            </button>
-
-            <p className="text-xs text-gray-400 text-center">
-              Access is limited to the NEXA administrator account.
+          <div className="relative z-10 max-w-xl py-10">
+            <p className="eyebrow">Private residence intelligence</p>
+            <h1 className="mt-5 font-display text-[3.35rem] font-semibold leading-[1.04] tracking-[-0.05em] text-white xl:text-[4rem]">
+              Your home, in
+              <span className="block text-nexa-gold">perfect command.</span>
+            </h1>
+            <p className="mt-6 max-w-md text-[15px] leading-relaxed text-white/55">
+              A considered smart-home experience for lighting, sensors, automations and energy — engineered to feel effortless.
             </p>
-          </form>
-        ) : (
-          <form
-            onSubmit={handleMfaSubmit}
-            className="bg-white/80 backdrop-blur-xl rounded-3xl border border-white/70 shadow-xl shadow-indigo-100/60 p-6 sm:p-8 space-y-5"
+
+            <div className="mt-10 grid gap-3 sm:grid-cols-3">
+              {highlights.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <div
+                    key={item.title}
+                    className="rounded-2xl border border-white/[0.08] bg-white/[0.035] p-4 backdrop-blur-sm"
+                  >
+                    <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-nexa-gold/25 bg-nexa-gold/10 text-nexa-gold">
+                      <Icon className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                    </span>
+                    <p className="mt-3 font-display text-xs font-semibold text-white">{item.title}</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-white/45">{item.copy}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="relative z-10 flex items-center gap-3 text-[11px] text-white/35">
+            <span className="h-px w-10 bg-nexa-gold/50" aria-hidden="true" />
+            NEXA Smart Home · Private administrator access
+          </div>
+
+          <div
+            className="pointer-events-none absolute -right-36 top-1/2 h-[30rem] w-[30rem] -translate-y-1/2 rounded-full border border-nexa-gold/10"
+            aria-hidden="true"
           >
-            <div className="text-sm text-gray-600">
-              {useRecoveryCode
-                ? 'Enter one of your saved recovery codes. Each code works only once.'
-                : 'Enter the 6-digit code from your authenticator app.'}
+            <div className="absolute inset-10 rounded-full border border-nexa-gold/[0.08]" />
+            <div className="absolute inset-24 rounded-full border border-white/[0.05]" />
+            <div className="absolute left-1/2 top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-nexa-gold/60 shadow-[0_0_28px_rgba(212,175,55,0.6)]" />
+          </div>
+        </section>
+
+        <section
+          className="flex min-h-[100dvh] flex-col items-center justify-center px-4 py-7 sm:px-8 lg:px-10"
+          style={{
+            paddingTop: 'calc(1.75rem + env(safe-area-inset-top, 0px))',
+            paddingBottom: 'calc(1.75rem + env(safe-area-inset-bottom, 0px))',
+          }}
+        >
+          <div className="w-full max-w-[26.5rem]">
+            <div className="mb-8 flex flex-col items-center text-center lg:hidden">
+              <NexaLogo />
+              <p className="eyebrow mt-7">Smart home access</p>
+              <h1 className="mt-3 font-display text-[1.85rem] font-semibold leading-tight tracking-[-0.04em] text-white">
+                {step === 'mfa' ? 'Verify it’s you.' : 'Welcome home.'}
+              </h1>
+              <p className="mt-2 text-sm text-white/50">
+                {step === 'mfa'
+                  ? 'One more step to protect your home.'
+                  : 'Sign in to your private NEXA command centre.'}
+              </p>
             </div>
 
-            <div>
-              <label htmlFor="login-mfa-code" className="block text-sm font-medium text-gray-700 mb-1.5">
-                {useRecoveryCode ? 'Recovery code' : 'Authentication code'}
-              </label>
-              <div className="relative">
-                <KeyRound className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  id="login-mfa-code"
-                  type="text"
-                  inputMode={useRecoveryCode ? 'text' : 'numeric'}
-                  autoComplete="one-time-code"
-                  value={mfaCode}
-                  onChange={(event) => setMfaCode(event.target.value)}
-                  placeholder={useRecoveryCode ? 'XXXX-XXXX-XXXX' : '000000'}
-                  maxLength={useRecoveryCode ? 32 : 6}
-                  className="w-full rounded-xl border border-gray-200 bg-white/90 pl-10 pr-3.5 py-2.5 text-sm text-gray-900 tracking-widest outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100 transition"
-                  disabled={submitting}
-                  autoFocus
-                />
-              </div>
+            <div className="hidden lg:block">
+              <p className="eyebrow">Administrator access</p>
+              <h2 className="mt-3 font-display text-[2.15rem] font-semibold leading-tight tracking-[-0.04em] text-white">
+                {step === 'mfa' ? 'Verify it’s you.' : 'Welcome back.'}
+              </h2>
+              <p className="mt-2 text-sm text-white/50">
+                {step === 'mfa'
+                  ? 'Enter your verification code to continue securely.'
+                  : 'Sign in to your private NEXA command centre.'}
+              </p>
             </div>
 
-            {error && (
-              <div
-                role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
+            {step === 'password' ? (
+              <form
+                onSubmit={handleSubmit}
+                className="mt-6 space-y-5 rounded-[2rem] border border-white/10 bg-white/[0.05] p-5 text-white shadow-[0_40px_100px_-36px_rgba(0,0,0,0.85)] sm:p-8"
               >
-                {error}
-              </div>
+                <div>
+                  <label htmlFor="login-email" className="label">
+                    Email
+                  </label>
+                  <div className="relative">
+                    <Mail
+                      className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/42"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-email"
+                      type="email"
+                      autoComplete="username"
+                      value={email}
+                      onChange={(event) => setEmail(event.target.value)}
+                      placeholder="admin@nexa.local"
+                      className="input min-h-[3rem] pl-10"
+                      disabled={submitting}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="login-password" className="label">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <Lock
+                      className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/42"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      placeholder="Enter your password"
+                      className="input min-h-[3rem] pl-10"
+                      disabled={submitting}
+                    />
+                  </div>
+                </div>
+
+                {error && (
+                  <Alert role="alert">
+                    {error}
+                  </Alert>
+                )}
+
+                <Button type="submit" size="lg" loading={submitting} className="w-full">
+                  {!submitting && <ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+                  {submitting ? 'Signing in…' : 'Sign in securely'}
+                </Button>
+
+                <p className="text-center text-xs leading-relaxed text-white/42">
+                  Access is limited to the NEXA administrator account.
+                </p>
+              </form>
+            ) : (
+              <form
+                onSubmit={handleMfaSubmit}
+                className="mt-6 space-y-5 rounded-[2rem] border border-white/10 bg-white/[0.05] p-5 text-white shadow-[0_40px_100px_-36px_rgba(0,0,0,0.85)] sm:p-8"
+              >
+                <div className="surface-muted flex items-start gap-3 p-3.5">
+                  <span
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/30 bg-nexa-gold/10 text-gold-light"
+                    aria-hidden="true"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                  </span>
+                  <p className="text-xs leading-relaxed text-white/65">
+                    {useRecoveryCode
+                      ? 'Enter one of your saved recovery codes. Each code works only once.'
+                      : 'Enter the 6-digit code from your authenticator app.'}
+                  </p>
+                </div>
+
+                <div>
+                  <label htmlFor="login-mfa-code" className="label">
+                    {useRecoveryCode ? 'Recovery code' : 'Authentication code'}
+                  </label>
+                  <div className="relative">
+                    <KeyRound
+                      className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/42"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="login-mfa-code"
+                      type="text"
+                      inputMode={useRecoveryCode ? 'text' : 'numeric'}
+                      autoComplete="one-time-code"
+                      value={mfaCode}
+                      onChange={(event) => setMfaCode(event.target.value)}
+                      placeholder={useRecoveryCode ? 'XXXX-XXXX-XXXX' : '000000'}
+                      maxLength={useRecoveryCode ? 32 : 6}
+                      className="input min-h-[3rem] pl-10 tracking-[0.18em]"
+                      disabled={submitting}
+                      autoFocus
+                    />
+                  </div>
+                </div>
+
+                {error && (
+                  <Alert role="alert">
+                    {error}
+                  </Alert>
+                )}
+
+                <Button type="submit" size="lg" loading={submitting} className="w-full">
+                  {!submitting && <ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+                  {submitting ? 'Verifying…' : 'Verify and sign in'}
+                </Button>
+
+                <div className="flex flex-col gap-2 text-xs min-[380px]:flex-row min-[380px]:items-center min-[380px]:justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUseRecoveryCode((value) => !value);
+                      setMfaCode('');
+                      setError(null);
+                    }}
+                    disabled={submitting}
+                    className="min-h-10 rounded-full px-2 font-semibold text-white/75 underline decoration-nexa-gold decoration-2 underline-offset-4 transition-colors hover:text-white disabled:opacity-60"
+                  >
+                    {useRecoveryCode ? 'Use an authenticator code' : 'Use a recovery code'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBackToPassword}
+                    disabled={submitting}
+                    className="min-h-10 rounded-full px-2 font-medium text-white/42 transition-colors hover:text-white disabled:opacity-60"
+                  >
+                    Back to sign in
+                  </button>
+                </div>
+              </form>
             )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-indigo-200 hover:from-indigo-700 hover:to-purple-700 disabled:opacity-60 disabled:cursor-not-allowed transition"
-            >
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
-              {submitting ? 'Verifying...' : 'Verify and sign in'}
-            </button>
-
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setUseRecoveryCode((value) => !value);
-                  setMfaCode('');
-                  setError(null);
-                }}
-                disabled={submitting}
-                className="font-medium text-indigo-600 hover:text-indigo-700 disabled:opacity-60"
-              >
-                {useRecoveryCode ? 'Use an authenticator code' : 'Use a recovery code'}
-              </button>
-              <button
-                type="button"
-                onClick={handleBackToPassword}
-                disabled={submitting}
-                className="font-medium text-gray-500 hover:text-gray-700 disabled:opacity-60"
-              >
-                Back to sign in
-              </button>
-            </div>
-          </form>
-        )}
+            <p className="mt-6 text-center text-[11px] leading-relaxed text-white/35">
+              Protected by session security, rate limiting and audit logging.
+            </p>
+          </div>
+        </section>
       </div>
     </div>
   );

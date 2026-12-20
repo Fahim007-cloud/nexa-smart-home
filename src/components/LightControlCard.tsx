@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
+import { AlertCircle, Lightbulb, MapPin } from 'lucide-react';
 import type { LightState } from '../services/homeAssistantService';
 import { toggleLight } from '../services/homeAssistantService';
+import { Badge, Toggle, cn } from './ui';
 
 interface LightControlCardProps {
   light: LightState;
@@ -37,14 +39,6 @@ export const LightControlCard: React.FC<LightControlCardProps> = ({ light, onTog
     }
   };
 
-  const toggleButtonClass = unavailable
-    ? 'bg-gray-100 text-gray-400'
-    : isOn
-      ? 'bg-green-100 text-green-600 hover:bg-green-200'
-      : 'bg-red-100 text-red-600 hover:bg-red-200';
-
-  const togglingClass = isToggling ? 'opacity-50 cursor-not-allowed' : '';
-
   const brightness = unavailable
     ? null
     : typeof light.brightnessPct === 'number'
@@ -53,46 +47,102 @@ export const LightControlCard: React.FC<LightControlCardProps> = ({ light, onTog
         ? Math.round((light.brightness / 255) * 100)
         : null;
 
+  const statusLabel = unavailable ? 'Unavailable' : isOn ? 'On' : 'Off';
+
   return (
-    <div className="group bg-white/80 backdrop-blur-sm border border-gray-100 rounded-2xl p-5 shadow-sm transition-all hover:shadow-md hover:border-indigo-200">
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex-1">
-          <div className="flex items-center gap-2">
-            <h3 className="text-base font-medium text-gray-900">{light.name}</h3>
-            {unavailable && (
-              <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-gray-200 text-gray-500">
-                Unavailable
-              </span>
+    <div
+      className={cn(
+        'surface card-hover group relative overflow-hidden p-4 sm:p-5',
+        isOn && 'border-nexa-gold/40',
+        unavailable && 'opacity-80',
+      )}
+    >
+      <span
+        className={cn(
+          'pointer-events-none absolute inset-x-0 top-0 h-[3px] bg-gradient-to-r from-nexa-gold via-gold-200 to-transparent transition-opacity duration-500',
+          isOn && !unavailable ? 'opacity-100' : 'opacity-0',
+        )}
+        aria-hidden="true"
+      />
+
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <span
+            className={cn(
+              'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors duration-300',
+              isOn && !unavailable
+                ? 'border-nexa-gold/40 bg-nexa-gold/10 text-gold-light'
+                : 'border-white/[0.08] bg-white/[0.05] text-white/42',
+            )}
+            aria-hidden="true"
+          >
+            <Lightbulb className="h-[1.15rem] w-[1.15rem]" strokeWidth={1.8} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h3 className="break-words font-display text-sm font-semibold leading-snug text-white sm:text-base">
+              {light.name}
+            </h3>
+            {light.room?.trim() && (
+              <p className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-white/55">
+                <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{light.room}</span>
+              </p>
             )}
           </div>
-          <p className="text-sm text-gray-500">{light.room || 'No room'}</p>
-
-          <div className="flex items-center gap-2 mt-1">
-            <span className={`text-xs font-medium ${isOn ? 'text-green-600' : 'text-gray-500'}`}>
-              {unavailable ? 'No state' : isOn ? 'ON' : 'OFF'}
-            </span>
-            {brightness !== null && isOn && (
-              <span className="text-xs text-gray-400">{brightness}% brightness</span>
-            )}
-          </div>
-
-          {error && <p className="text-xs text-red-500 mt-1">{error}</p>}
         </div>
 
-        <button
-          onClick={handleToggle}
-          disabled={isToggling || unavailable}
-          className={`flex-shrink-0 rounded-lg p-2 transition-colors ${toggleButtonClass} ${togglingClass}`}
-          aria-label={`Toggle ${light.name}`}
-          aria-pressed={isOn}
-        >
-          {isOn ? (
-            <span className="block h-4 w-4 rounded bg-green-600" />
-          ) : (
-            <span className="block h-4 w-4 rounded bg-red-600" />
-          )}
-        </button>
+        <Toggle
+          checked={isOn}
+          onChange={handleToggle}
+          label={`Toggle ${light.name}`}
+          disabled={unavailable}
+          loading={isToggling}
+        />
       </div>
+
+      <div className="mt-4 flex items-center justify-between gap-2">
+        <Badge tone={isOn && !unavailable ? 'gold' : 'neutral'}>
+          <span
+            className={cn(
+              'h-1.5 w-1.5 rounded-full',
+              isOn && !unavailable ? 'bg-nexa-gold' : 'bg-white/20',
+            )}
+            aria-hidden="true"
+          />
+          {statusLabel}
+        </Badge>
+        <span className="text-[11px] tabular-nums text-white/42">
+          {brightness !== null ? `${brightness}% brightness` : 'Brightness not reported'}
+        </span>
+      </div>
+
+      <div className="mt-3">
+        <div
+          className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]"
+          role="meter"
+          aria-label={`${light.name} reported brightness`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={brightness ?? 0}
+        >
+          <div
+            className={cn(
+              'h-full rounded-full transition-[width] duration-500 ease-out',
+              isOn && !unavailable
+                ? 'bg-gradient-to-r from-gold-500 to-nexa-gold'
+                : 'bg-white/20',
+            )}
+            style={{ width: `${Math.min(100, Math.max(0, brightness ?? 0))}%` }}
+          />
+        </div>
+      </div>
+
+      {error && (
+        <p className="mt-3 flex items-start gap-1.5 text-xs text-white/75" role="alert">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-gold-light" aria-hidden="true" />
+          {error}
+        </p>
+      )}
     </div>
   );
 };

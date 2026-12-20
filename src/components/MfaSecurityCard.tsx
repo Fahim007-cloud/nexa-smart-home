@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { QrCode, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   confirmMfaEnrollment,
   disableMfa,
@@ -7,6 +8,7 @@ import {
   type MfaEnrollmentStart,
   type MfaStatus,
 } from '../services/authService';
+import { Alert, Badge, Button, Card, Skeleton } from './ui';
 
 export const MfaSecurityCard: React.FC = () => {
   const [status, setStatus] = useState<MfaStatus | null>(null);
@@ -112,151 +114,206 @@ export const MfaSecurityCard: React.FC = () => {
   };
 
   return (
-    <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-6 mb-8 border border-gray-100">
-      <div className="flex flex-wrap items-start justify-between gap-3 mb-2">
-        <div>
-          <h3 className="text-lg font-medium text-gray-900">Two-Factor Authentication (MFA)</h3>
-          <p className="text-sm text-gray-500">
-            Protect admin sign-in with an authenticator app and single-use recovery codes.
-          </p>
+    <Card className="p-5 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex min-w-0 items-start gap-3">
+          <span
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-nexa-gold/30 bg-nexa-gold/10 text-gold-light"
+            aria-hidden="true"
+          >
+            <ShieldCheck className="h-5 w-5" strokeWidth={1.8} />
+          </span>
+          <div className="min-w-0">
+            <h3 className="font-display text-lg font-semibold text-white sm:text-xl">
+              Two-factor authentication
+            </h3>
+            <p className="mt-1 max-w-2xl text-sm leading-relaxed text-white/55">
+              Protect admin sign-in with an authenticator app and single-use recovery codes.
+            </p>
+          </div>
         </div>
         {status && (
-          <span
-            className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-medium ${
-              status.enabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'
-            }`}
-          >
+          <Badge tone={status.enabled ? 'gold' : 'neutral'}>
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${status.enabled ? 'bg-nexa-gold' : 'bg-white/20'}`}
+              aria-hidden="true"
+            />
             {status.enabled ? 'Enabled' : 'Not enabled'}
-          </span>
+          </Badge>
         )}
       </div>
 
-      {loading && <p className="text-sm text-gray-500 mt-4">Loading MFA status...</p>}
-
-      {error && (
-        <div role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
-          {error}
+      {loading && (
+        <div className="mt-5 space-y-2.5">
+          <Skeleton className="h-4 w-2/3" />
+          <Skeleton className="h-11 w-40 rounded-full" />
         </div>
       )}
 
+      {error && (
+        <Alert role="alert" className="mt-4">
+          {error}
+        </Alert>
+      )}
+
       {!loading && recoveryCodes && (
-        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4">
-          <h4 className="text-sm font-semibold text-amber-900">Save your recovery codes now</h4>
-          <p className="text-xs text-amber-800 mt-1">
-            These codes are shown only once. Each code works once if you lose your authenticator app.
-          </p>
-          <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
+        <div className="surface-gold mt-5 p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <span
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/40 bg-white/[0.07] text-gold-light"
+              aria-hidden="true"
+            >
+              <ShieldAlert className="h-5 w-5" />
+            </span>
+            <div className="min-w-0">
+              <h4 className="font-display text-sm font-semibold text-white">
+                Save your recovery codes now
+              </h4>
+              <p className="mt-1 text-xs leading-relaxed text-white/75">
+                These codes are shown only once. Each code works once if you lose your authenticator app.
+              </p>
+            </div>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 min-[380px]:grid-cols-2 sm:grid-cols-3">
             {recoveryCodes.map((code) => (
-              <code key={code} className="rounded-lg bg-white/80 px-2 py-1.5 text-xs font-mono text-gray-800 border border-amber-200">
+              <code
+                key={code}
+                className="break-all rounded-xl border border-nexa-gold/35 bg-white/[0.05] px-3 py-2 text-center font-mono text-xs font-semibold tracking-wider text-white"
+              >
                 {code}
               </code>
             ))}
           </div>
-          <button
+          <Button
             type="button"
             onClick={() => setRecoveryCodes(null)}
-            className="mt-4 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+            className="mt-4 w-full sm:w-auto"
           >
             I have saved these codes
-          </button>
+          </Button>
         </div>
       )}
 
       {!loading && !recoveryCodes && enrollment && (
-        <div className="mt-4 rounded-xl border border-indigo-100 bg-indigo-50/50 p-4">
-          <h4 className="text-sm font-semibold text-gray-900">Scan this QR code</h4>
-          <p className="text-xs text-gray-600 mt-1">
-            Scan the QR code with your authenticator app, then enter the 6-digit code to confirm.
-          </p>
-          <div className="mt-3 flex justify-center">
+        <div className="surface-muted mt-5 p-4 sm:p-5">
+          <div className="flex items-start gap-3">
+            <span
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/30 bg-white/[0.05] text-gold-light"
+              aria-hidden="true"
+            >
+              <QrCode className="h-5 w-5" />
+            </span>
+            <div className="min-w-0">
+              <h4 className="font-display text-sm font-semibold text-white">Scan this QR code</h4>
+              <p className="mt-1 text-xs leading-relaxed text-white/55">
+                Scan the QR code with your authenticator app, then enter the 6-digit code to confirm.
+              </p>
+            </div>
+          </div>
+          <div className="mt-4 flex justify-center">
             <img
               src={enrollment.qrCodeDataUrl}
               alt="MFA setup QR code"
-              className="h-48 w-48 rounded-xl border border-indigo-100 bg-white p-2"
+              className="h-44 w-44 rounded-2xl border border-nexa-gold/30 bg-white p-2.5 shadow-premium sm:h-48 sm:w-48"
             />
           </div>
-          <form onSubmit={handleConfirmEnrollment} className="mt-4 flex flex-col sm:flex-row gap-3">
-            <label htmlFor="mfa-enroll-code" className="sr-only">
-              Authenticator code
-            </label>
-            <input
-              id="mfa-enroll-code"
-              type="text"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              value={enrollmentCode}
-              onChange={(event) => setEnrollmentCode(event.target.value)}
-              placeholder="6-digit code"
-              maxLength={6}
-              disabled={busy}
-              className="flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
-            />
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
-            >
-              {busy ? 'Confirming...' : 'Confirm and enable MFA'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setEnrollment(null);
-                setEnrollmentCode('');
-                setError(null);
-              }}
-              disabled={busy}
-              className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 disabled:opacity-60"
-            >
-              Cancel
-            </button>
+          <form onSubmit={handleConfirmEnrollment} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="min-w-0 flex-1">
+              <label htmlFor="mfa-enroll-code" className="label">
+                Authenticator code
+              </label>
+              <input
+                id="mfa-enroll-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={enrollmentCode}
+                onChange={(event) => setEnrollmentCode(event.target.value)}
+                placeholder="6-digit code"
+                maxLength={6}
+                disabled={busy}
+                className="input tracking-[0.2em]"
+              />
+            </div>
+            <div className="flex flex-col gap-2 min-[420px]:flex-row">
+              <Button type="submit" loading={busy}>
+                {busy ? 'Confirming…' : 'Confirm and enable MFA'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setEnrollment(null);
+                  setEnrollmentCode('');
+                  setError(null);
+                }}
+                disabled={busy}
+              >
+                Cancel
+              </Button>
+            </div>
           </form>
         </div>
       )}
 
       {!loading && !recoveryCodes && !enrollment && status && !status.enabled && (
-        <div className="mt-4">
+        <div className="mt-5">
           {!status.mfaConfigured && (
-            <p className="text-sm text-amber-700 mb-3">
+            <Alert className="mb-3">
               MFA is not configured on the server yet. Add MFA_ENCRYPTION_KEY to enable setup.
-            </p>
+            </Alert>
           )}
-          <button
+          <Button
             type="button"
             onClick={handleStartEnrollment}
             disabled={busy || !status.mfaConfigured}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-60"
+            loading={busy}
           >
-            {busy ? 'Starting...' : 'Set up MFA'}
-          </button>
+            {!busy && <ShieldCheck className="h-4 w-4" aria-hidden="true" />}
+            {busy ? 'Starting…' : 'Set up MFA'}
+          </Button>
         </div>
       )}
 
       {!loading && !recoveryCodes && !enrollment && status?.enabled && (
-        <div className="mt-4">
-          <p className="text-sm text-gray-600">
-            MFA is active for admin sign-in. Recovery codes remaining:{' '}
-            <span className="font-medium text-gray-900">{status.recoveryCodesRemaining}</span>
-          </p>
+        <div className="mt-5">
+          <div className="surface-muted flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-white">MFA is active for admin sign-in.</p>
+              <p className="mt-1 text-xs text-white/55">
+                Recovery codes remaining:{' '}
+                <span className="font-semibold text-white">{status.recoveryCodesRemaining}</span>
+              </p>
+            </div>
+            <span
+              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-nexa-gold/35 bg-nexa-gold/10 px-3 py-1 text-[11px] font-semibold text-white/75"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-gold-light" aria-hidden="true" />
+              Protected
+            </span>
+          </div>
 
           {!showDisable ? (
-            <button
+            <Button
               type="button"
+              variant="danger"
+              size="sm"
+              className="mt-3"
               onClick={() => {
                 setShowDisable(true);
                 setError(null);
               }}
-              className="mt-3 rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-600 hover:bg-red-50"
             >
+              <ShieldAlert className="h-4 w-4" aria-hidden="true" />
               Disable MFA
-            </button>
+            </Button>
           ) : (
-            <form onSubmit={handleDisableMfa} className="mt-4 space-y-3 rounded-xl border border-red-100 bg-red-50/40 p-4">
-              <p className="text-xs text-gray-600">
+            <form onSubmit={handleDisableMfa} className="surface-gold mt-4 space-y-3 p-4">
+              <p className="text-xs leading-relaxed text-white/75">
                 Confirm with your password and a current 6-digit authenticator code or one unused recovery code.
               </p>
               <div>
-                <label htmlFor="mfa-disable-password" className="block text-xs font-medium text-gray-600 mb-1">
+                <label htmlFor="mfa-disable-password" className="label">
                   Password
                 </label>
                 <input
@@ -266,11 +323,11 @@ export const MfaSecurityCard: React.FC = () => {
                   value={disablePassword}
                   onChange={(event) => setDisablePassword(event.target.value)}
                   disabled={busy}
-                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                  className="input"
                 />
               </div>
               <div>
-                <label htmlFor="mfa-disable-code" className="block text-xs font-medium text-gray-600 mb-1">
+                <label htmlFor="mfa-disable-code" className="label">
                   Authenticator or recovery code
                 </label>
                 <input
@@ -282,19 +339,16 @@ export const MfaSecurityCard: React.FC = () => {
                   onChange={(event) => setDisableCode(event.target.value)}
                   placeholder="000000 or XXXX-XXXX-XXXX"
                   disabled={busy}
-                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                  className="input"
                 />
               </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-60"
-                >
-                  {busy ? 'Disabling...' : 'Confirm disable MFA'}
-                </button>
-                <button
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                <Button type="submit" variant="danger" loading={busy}>
+                  {busy ? 'Disabling…' : 'Confirm disable MFA'}
+                </Button>
+                <Button
                   type="button"
+                  variant="outline"
                   onClick={() => {
                     setShowDisable(false);
                     setDisablePassword('');
@@ -302,15 +356,14 @@ export const MfaSecurityCard: React.FC = () => {
                     setError(null);
                   }}
                   disabled={busy}
-                  className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 disabled:opacity-60"
                 >
                   Cancel
-                </button>
+                </Button>
               </div>
             </form>
           )}
         </div>
       )}
-    </div>
+    </Card>
   );
 };

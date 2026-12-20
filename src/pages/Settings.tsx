@@ -1,9 +1,24 @@
 import React, { useState, useEffect } from 'react';
+import { Clock, Plus, ShieldCheck, Trash2, User } from 'lucide-react';
 import { ConnectionStatusIndicator } from '../components/ConnectionStatusIndicator';
 import { MfaSecurityCard } from '../components/MfaSecurityCard';
+import { PwaInstallCard } from '../components/PwaInstallButton';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  NexaLogo,
+  PageIntro,
+  Skeleton,
+  Toggle,
+  cn,
+} from '../components/ui';
+import { useAuth } from '../hooks/useAuth';
 import { getTimers, saveTimer, deleteTimer, type LightTimer } from '../services/homeAssistantService';
 
 export const Settings: React.FC = () => {
+  const { email } = useAuth();
   const [timers, setTimers] = useState<LightTimer[]>([]);
   const [loading, setLoading] = useState(true);
   const [newTimer, setNewTimer] = useState({
@@ -13,6 +28,7 @@ export const Settings: React.FC = () => {
     delayMinutes: 5,
     isEnabled: true,
   });
+
   const loadTimers = async () => {
     try {
       const fetchedTimers = await getTimers();
@@ -65,124 +81,286 @@ export const Settings: React.FC = () => {
     }
   };
 
+  const initial = (email?.trim().charAt(0) || 'A').toUpperCase();
+
   return (
-    <div className="min-h-screen bg-gray-50">
-      <main className="pt-24 pb-8">
-        <div className="max-w-7xl mx-auto px-6">
-          <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-8 mb-8 border border-gray-100">
-            <h2 className="text-3xl font-bold text-gray-900 mb-6">Settings</h2>
-            <p className="text-gray-500 mb-8">Configure your NEXA Smart Home preferences</p>
-          </div>
+    <div className="space-y-6 sm:space-y-7">
+      <PageIntro
+        eyebrow="Preferences & protection"
+        title="Settings"
+        description="Manage your administrator profile, security, Home Assistant connection and automatic light timers."
+        actions={
+          <span className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white/60">
+            <ShieldCheck className="h-3.5 w-3.5 text-nexa-gold" aria-hidden="true" />
+            Admin session
+          </span>
+        }
+      />
 
-          {/* Home Assistant Connection */}
-          <div className="mb-8">
-            <ConnectionStatusIndicator />
-          </div>
-
-          {/* Stage 5 MFA security */}
-          <MfaSecurityCard />
-
-          {/* Automatic Light Timers */}
-          <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-6 mb-8 border border-gray-100">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Automatic Light Timers</h3>
-            <p className="text-sm text-gray-500 mb-4">Set lights to turn off automatically after a delay</p>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-              <div>
-                <label className="block text-xs font-medium text-gray-500 mb-1">Light Entity ID</label>
-                <input
-                  type="text"
-                  value={newTimer.lightId}
-                  onChange={(e) => setNewTimer({ ...newTimer, lightId: e.target.value })}
-                  placeholder="e.g., light.living_room"
-                  className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-gray-500 mb-1">Light Name</label>
-                <input
-                  type="text"
-                  value={newTimer.lightName}
-                  onChange={(e) => setNewTimer({ ...newTimer, lightName: e.target.value })}
-                  placeholder="e.g., Living Room Light"
-                  className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-gray-500 mb-1">Delay (minutes)</label>
-                <input
-                  type="number"
-                  value={newTimer.delayMinutes}
-                  onChange={(e) => setNewTimer({ ...newTimer, delayMinutes: parseInt(e.target.value) || 5 })}
-                  min="1"
-                  className="w-full px-3 py-2 bg-white border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-                />
+      <div className="grid gap-4 lg:gap-5 xl:grid-cols-12">
+        <Card className="flex flex-col p-5 sm:p-6 xl:col-span-5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/25 bg-nexa-gold/10 text-gold-light"
+                aria-hidden="true"
+              >
+                <User className="h-[1.15rem] w-[1.15rem]" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-white">Profile &amp; session</h3>
+                <p className="mt-0.5 text-[11px] text-white/55">Your administrator identity</p>
               </div>
             </div>
-            <div className="flex items-center gap-2 mb-6">
-              <input
-                type="checkbox"
-                checked={newTimer.isEnabled}
-                onChange={(e) => setNewTimer({ ...newTimer, isEnabled: e.target.checked })}
-                className="w-4 h-4 text-indigo-600 bg-gray-100 border-gray-300 rounded focus:ring-indigo-500 focus:ring-2"
-              />
-              <label className="text-sm text-gray-600">Enable timer when created</label>
-            </div>
-            <button
-              onClick={handleSaveTimer}
-              className="w-full py-3 bg-indigo-600 text-white rounded-lg font-medium hover:bg-indigo-500 transition-colors disabled:opacity-50"
-              disabled={!newTimer.lightId || !newTimer.lightName}
+            <Badge tone="gold">Administrator</Badge>
+          </div>
+
+          <div className="mt-5 flex min-w-0 items-center gap-4">
+            <span
+              className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-nexa-black font-display text-xl font-semibold text-nexa-gold shadow-premium"
+              aria-hidden="true"
             >
-              Add Timer
-            </button>
+              {initial}
+            </span>
+            <div className="min-w-0">
+              <p className="break-all font-display text-base font-semibold leading-snug text-white sm:text-lg">
+                {email || 'Administrator'}
+              </p>
+              <p className="mt-1 text-xs text-white/55">NEXA administrator account</p>
+            </div>
           </div>
 
-          {/* Timers List */}
-          <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-6 border border-gray-100">
-            <h3 className="text-lg font-medium text-gray-900 mb-4">Active Timers</h3>
+          <dl className="mt-5 grid grid-cols-1 gap-2.5 min-[400px]:grid-cols-2">
+            <div className="surface-muted p-3.5">
+              <dt className="text-[10px] font-semibold uppercase tracking-[0.12em] text-white/42">
+                Session
+              </dt>
+              <dd className="mt-1 text-sm font-medium text-white">Browser session</dd>
+            </div>
+            <div className="surface-muted p-3.5">
+              <dt className="text-[10px] font-semibold uppercase tracking-[0.12em] text-white/42">
+                Access level
+              </dt>
+              <dd className="mt-1 text-sm font-medium text-white">Full home control</dd>
+            </div>
+          </dl>
+
+          <p className="mt-4 text-[11px] leading-relaxed text-white/42">
+            Your session is protected with secure access and refresh tokens. Use the profile menu in the
+            header to sign out of this browser.
+          </p>
+        </Card>
+
+        <div className="min-w-0 xl:col-span-7">
+          <ConnectionStatusIndicator />
+        </div>
+      </div>
+
+      <MfaSecurityCard />
+
+      <PwaInstallCard />
+
+      <div className="grid gap-4 lg:gap-5 xl:grid-cols-12">
+        <Card className="min-w-0 p-5 sm:p-6 xl:col-span-7">
+          <div className="flex items-center gap-3">
+            <span
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/25 bg-nexa-gold/10 text-gold-light"
+              aria-hidden="true"
+            >
+              <Clock className="h-[1.15rem] w-[1.15rem]" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-base font-semibold text-white sm:text-lg">
+                Automatic light timers
+              </h3>
+              <p className="mt-0.5 text-xs text-white/55">
+                Set lights to turn off automatically after a delay.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="min-w-0">
+              <label htmlFor="timer-light-id" className="label">
+                Light entity ID
+              </label>
+              <input
+                id="timer-light-id"
+                type="text"
+                value={newTimer.lightId}
+                onChange={(e) => setNewTimer({ ...newTimer, lightId: e.target.value })}
+                placeholder="light.living_room"
+                className="input"
+              />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="timer-light-name" className="label">
+                Light name
+              </label>
+              <input
+                id="timer-light-name"
+                type="text"
+                value={newTimer.lightName}
+                onChange={(e) => setNewTimer({ ...newTimer, lightName: e.target.value })}
+                placeholder="Living Room Light"
+                className="input"
+              />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="timer-delay" className="label">
+                Delay (minutes)
+              </label>
+              <input
+                id="timer-delay"
+                type="number"
+                value={newTimer.delayMinutes}
+                onChange={(e) => setNewTimer({ ...newTimer, delayMinutes: parseInt(e.target.value) || 5 })}
+                min="1"
+                className="input"
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.05] px-4 py-3">
+            <span className="text-xs font-medium text-white/75 sm:text-sm">
+              Enable timer when created
+            </span>
+            <Toggle
+              checked={newTimer.isEnabled}
+              onChange={() => setNewTimer({ ...newTimer, isEnabled: !newTimer.isEnabled })}
+              label="Enable timer when created"
+            />
+          </div>
+
+          <Button
+            onClick={() => void handleSaveTimer()}
+            className="mt-4 w-full"
+            disabled={!newTimer.lightId || !newTimer.lightName}
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            Add timer
+          </Button>
+        </Card>
+
+        <Card className="min-w-0 p-5 sm:p-6 xl:col-span-5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="font-display text-base font-semibold text-white sm:text-lg">
+                Active timers
+              </h3>
+              <p className="mt-0.5 text-xs text-white/55">Auto-off schedules for your lights</p>
+            </div>
+            <Badge tone={timers.length > 0 ? 'gold' : 'neutral'}>
+              {timers.length} timer{timers.length === 1 ? '' : 's'}
+            </Badge>
+          </div>
+
+          <div className="mt-4">
             {loading ? (
-              <p className="text-gray-500">Loading timers...</p>
+              <div className="space-y-2.5">
+                <Skeleton className="h-[7.5rem] w-full rounded-2xl" />
+                <Skeleton className="h-[7.5rem] w-full rounded-2xl" />
+              </div>
             ) : timers.length === 0 ? (
-              <p className="text-gray-500">No timers configured</p>
+              <EmptyState
+                icon={<Clock className="h-5 w-5" aria-hidden="true" />}
+                title="No timers configured"
+                description="Add a timer to switch a light off automatically after a set delay."
+                className="py-8"
+              />
             ) : (
-              <div className="space-y-3">
+              <ul className="space-y-2.5">
                 {timers.map((timer) => (
-                  <div key={timer.id} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg border border-gray-100">
-                    <div className="flex-1">
-                      <p className="text-sm font-medium text-gray-900">{timer.lightName}</p>
-                      <p className="text-xs text-gray-500">{timer.lightId} {timer.room ? `• ${timer.room}` : ''}</p>
-                      <p className="text-xs text-gray-500 mt-1">Auto-off after {timer.delayMinutes} minute{s(timer.delayMinutes)}</p>
+                  <li
+                    key={timer.id}
+                    className="rounded-2xl border border-white/[0.08] bg-white/[0.045] p-4"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        <span
+                          className={cn(
+                            'flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border',
+                            timer.isEnabled
+                              ? 'border-nexa-gold/35 bg-nexa-gold/10 text-gold-light'
+                              : 'border-white/[0.07] bg-white/[0.05] text-white/42',
+                          )}
+                          aria-hidden="true"
+                        >
+                          <Clock className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="break-words text-sm font-semibold text-white">
+                            {timer.lightName}
+                          </p>
+                          <p className="mt-0.5 break-all text-[11px] text-white/55">
+                            {timer.lightId}
+                            {timer.room ? ` · ${timer.room}` : ''}
+                          </p>
+                          <p className="mt-1.5 text-xs text-white/65">
+                            Auto-off after{' '}
+                            <span className="font-semibold text-white">
+                              {timer.delayMinutes} minute{s(timer.delayMinutes)}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+                      <Toggle
+                        checked={timer.isEnabled}
+                        onChange={() => handleToggleTimer(timer)}
+                        label={
+                          timer.isEnabled
+                            ? `Disable timer for ${timer.lightName}`
+                            : `Enable timer for ${timer.lightName}`
+                        }
+                      />
                     </div>
-                    <div className="flex items-center gap-3">
+
+                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-3">
+                      <Badge tone={timer.isEnabled ? 'gold' : 'neutral'}>
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full',
+                            timer.isEnabled ? 'bg-nexa-gold' : 'bg-white/20',
+                          )}
+                          aria-hidden="true"
+                        />
+                        {timer.isEnabled ? 'Enabled' : 'Paused'}
+                      </Badge>
                       <button
-                        onClick={() => handleToggleTimer(timer)}
-                        className={`p-2 rounded-lg transition-colors ${timer.isEnabled ? 'bg-green-100 text-green-600 hover:bg-green-200' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                        title={timer.isEnabled ? 'Disable timer' : 'Enable timer'}
+                        type="button"
+                        onClick={() => void handleDeleteTimer(timer.id)}
+                        className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-white/55 transition-colors hover:bg-nexa-gold/10 hover:text-white"
+                        aria-label={`Delete timer for ${timer.lightName}`}
                       >
-                        {timer.isEnabled ? '✓' : '○'}
-                      </button>
-                      <button
-                        onClick={() => handleDeleteTimer(timer.id)}
-                        className="text-xs text-red-500 hover:text-red-700 font-medium"
-                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete
                       </button>
                     </div>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
           </div>
+        </Card>
+      </div>
 
-          <div>
-            <h3 className="text-lg font-medium text-gray-600">About NEXA</h3>
-            <p className="text-sm text-gray-500">
-              NEXA Smart Home v1.0.0<br />
-              Premium smart home management interface
+      <Card variant="dark" className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
+        <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:gap-5">
+          <div className="w-fit rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3">
+            <NexaLogo />
+          </div>
+          <div className="min-w-0">
+            <p className="font-display text-sm font-semibold text-white">NEXA Smart Home v1.0.0</p>
+            <p className="mt-1 text-xs leading-relaxed text-white/45">
+              A premium smart-home interface for lighting, sensors, automations and energy.
             </p>
           </div>
         </div>
-      </main>
+        <Badge tone="outline" className="w-fit shrink-0">
+          <ShieldCheck className="h-3 w-3 text-nexa-gold" aria-hidden="true" />
+          Private by design
+        </Badge>
+      </Card>
     </div>
   );
 };

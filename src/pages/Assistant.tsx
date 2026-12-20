@@ -1,5 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  ArrowRight,
+  Bot,
+  Lightbulb,
+  Loader2,
+  Mic,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
 import {
   haClient,
   type AiConfig,
@@ -9,6 +24,17 @@ import {
   type AutomationRule,
   type EnergySummary,
 } from '../services/homeAssistantService';
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  PageIntro,
+  Skeleton,
+  buttonStyles,
+  cn,
+} from '../components/ui';
 
 type Tab = 'chat' | 'insights' | 'energy';
 
@@ -72,12 +98,45 @@ function triggerText(rule: AutomationRule): string {
   return trigger.entityName ? `${base}: ${trigger.entityName}` : base;
 }
 
-function cardClass(extra = ''): string {
-  return `rounded-xl bg-white/80 backdrop-blur-sm border border-gray-100 p-4 ${extra}`;
+const InsightCard: React.FC<{
+  title: string;
+  children: React.ReactNode;
+  className?: string;
+  badge?: string;
+  badgeTone?: 'gold' | 'neutral' | 'dark' | 'outline';
+}> = ({ title, children, className = '', badge = 'Measured', badgeTone = 'gold' }) => (
+  <Card className={cn('min-w-0 p-5', className)}>
+    <div className="mb-3 flex items-start justify-between gap-2">
+      <h4 className="min-w-0 font-display text-sm font-semibold leading-snug text-white">
+        {title}
+      </h4>
+      <Badge tone={badgeTone} className="shrink-0">
+        {badge}
+      </Badge>
+    </div>
+    {children}
+  </Card>
+);
+
+function EmptyInsight({ children }: { children: React.ReactNode }) {
+  return <p className="text-xs leading-relaxed text-white/42">{children}</p>;
 }
 
 export const Assistant: React.FC = () => {
-  const [tab, setTab] = useState<Tab>('chat');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = (): Tab => {
+    const queryTab = searchParams.get('tab');
+    return queryTab === 'insights' || queryTab === 'energy' ? queryTab : 'chat';
+  };
+  const [tab, setTabState] = useState<Tab>(initialTab);
+  const setTab = (next: Tab) => {
+    setTabState(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === 'chat') nextParams.delete('tab');
+    else nextParams.set('tab', next);
+    setSearchParams(nextParams, { replace: true });
+  };
+
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null);
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages());
@@ -90,7 +149,7 @@ export const Assistant: React.FC = () => {
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [executingId, setExecutingId] = useState<string | null>(null);
   const recognitionRef = useRef<any>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [insights, setInsights] = useState<AiInsights | null>(null);
   const [suggestions, setSuggestions] = useState<AiSuggestion[]>([]);
@@ -127,7 +186,10 @@ export const Assistant: React.FC = () => {
   }, [messages]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = messagesContainerRef.current;
+    if (!container || (messages.length === 0 && !sending)) return;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    container.scrollTo({ top: container.scrollHeight, behavior: reduceMotion ? 'auto' : 'smooth' });
   }, [messages, sending]);
 
   useEffect(() => {
@@ -411,168 +473,254 @@ export const Assistant: React.FC = () => {
 
   const configured = aiConfig?.configured !== false;
 
+  const tabs: { key: Tab; label: string; icon: typeof Sparkles }[] = [
+    { key: 'chat', label: 'Chat', icon: Sparkles },
+    { key: 'insights', label: 'Insights', icon: Lightbulb },
+    { key: 'energy', label: 'Energy', icon: Zap },
+  ];
+
+  const energyMaxPower = energy?.available
+    ? Math.max(...energy.powerSensors.map((sensor) => sensor.watts), 1)
+    : 1;
+  const energyMaxDaily = energy?.available
+    ? Math.max(...energy.dailySeries.map((day) => day.kwh), 0.001)
+    : 1;
+
   return (
-    <div className="min-h-screen bg-gray-50">
-      <main className="pt-24 pb-8">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6">
-          <div className="bg-white/80 backdrop-blur-sm rounded-2xl p-5 sm:p-6 mb-6 border border-gray-100">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 className="text-2xl font-bold text-gray-900">AI Assistant</h2>
-                <p className="text-gray-500 text-sm">
-                  Ask about your home or control lights with natural language. Answers use live Home Assistant data.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {(['chat', 'insights', 'energy'] as Tab[]).map((key) => (
-                  <button
-                    key={key}
-                    onClick={() => setTab(key)}
-                    className={`px-3 py-1.5 rounded-full text-sm font-medium transition-colors ${
-                      tab === key ? 'bg-indigo-600 text-white' : 'bg-gray-200 text-gray-600 hover:bg-gray-300'
-                    }`}
-                  >
-                    {key === 'chat' ? 'Chat' : key === 'insights' ? 'Insights & Suggestions' : 'Energy'}
-                  </button>
-                ))}
-              </div>
-            </div>
-            {tab === 'chat' && aiConfig && !aiConfig.configured && (
-              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-                AI provider is not configured. Set AI_API_KEY (or BYTEPLUS_API_KEY) and AI_MODEL (or BYTEPLUS_MODEL) in
-                backend/.env, then restart the backend.
-              </div>
-            )}
-            {tab === 'chat' && aiConfig?.configured && (
-              <p className="mt-3 text-xs text-gray-400">
-                Provider: {aiConfig.provider} · Model: {aiConfig.model}
-              </p>
-            )}
-          </div>
+    <div className="space-y-6 sm:space-y-7">
+      <PageIntro
+        eyebrow="NEXA intelligence"
+        title="AI Assistant"
+        description="Ask about your home or control lights with natural language. Answers use live Home Assistant data."
+        actions={
+          <span className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white/60">
+            <span className="h-1.5 w-1.5 rounded-full bg-nexa-gold shadow-[0_0_8px_rgba(212,175,55,0.8)]" aria-hidden="true" />
+            Live Home Assistant data
+          </span>
+        }
+      />
 
-          {tab === 'chat' && (
-            <div className="bg-white/80 backdrop-blur-sm rounded-2xl border border-gray-100 flex flex-col h-[calc(100vh-14rem)] min-h-[480px]">
-              <div className="flex flex-wrap items-center gap-2 px-4 sm:px-5 py-3 border-b border-gray-100">
-                <button
-                  onClick={() => setAutoMode((value) => !value)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    autoMode ? 'bg-purple-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                  }`}
-                  title="Describe an automation and get a preview"
-                >
-                  {autoMode ? 'Automation mode: ON' : 'Create automation'}
-                </button>
-                <button
-                  onClick={() => setSpeakEnabled((value) => !value)}
-                  disabled={!speechOutputSupported}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-40 ${
-                    speakEnabled ? 'bg-indigo-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                  }`}
-                  title="Read assistant replies aloud"
-                >
-                  {speakEnabled ? 'Spoken replies: ON' : 'Spoken replies: OFF'}
-                </button>
-                <div className="flex-1" />
-                <button
-                  onClick={clearConversation}
-                  disabled={messages.length === 0}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 disabled:opacity-40"
-                >
-                  Clear conversation
-                </button>
-              </div>
+      <div
+        role="tablist"
+        aria-label="Assistant sections"
+        className="grid w-full grid-cols-3 gap-1 rounded-full border border-white/10 bg-white/[0.04] p-1 sm:inline-flex sm:w-auto"
+      >
+        {tabs.map((item) => {
+          const Icon = item.icon;
+          const selected = tab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              id={`assistant-tab-${item.key}`}
+              aria-selected={selected}
+              aria-controls={`assistant-panel-${item.key}`}
+              onClick={() => setTab(item.key)}
+              className={cn(
+                'inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-semibold transition-all duration-300 sm:px-5',
+                selected
+                  ? 'bg-nexa-gold text-nexa-black shadow-gold-glow'
+                  : 'text-white/55 hover:bg-white/[0.05] hover:text-white',
+              )}
+            >
+              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
 
-              <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 space-y-3">
-                {messages.length === 0 && (
-                  <div className="text-center py-8">
-                    <p className="text-gray-600 font-medium">Ask NEXA about your smart home</p>
-                    <p className="text-sm text-gray-400 mt-1">Try one of these:</p>
-                    <div className="flex flex-wrap justify-center gap-2 mt-4">
-                      {QUICK_PROMPTS.map((prompt) => (
-                        <button
-                          key={prompt}
-                          onClick={() => void sendMessage(prompt)}
-                          className="px-3 py-1.5 rounded-full text-sm bg-white border border-gray-200 text-gray-600 hover:border-indigo-400 hover:text-indigo-600 transition-colors"
-                        >
-                          {prompt}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+      {tab === 'chat' && (
+        <div
+          role="tabpanel"
+          id="assistant-panel-chat"
+          aria-labelledby="assistant-tab-chat"
+          className="space-y-3"
+        >
+          {aiConfig && !aiConfig.configured && (
+            <Alert tone="dark">
+              AI provider is not configured. Set AI_API_KEY (or BYTEPLUS_API_KEY) and AI_MODEL (or
+              BYTEPLUS_MODEL) in backend/.env, then restart the backend.
+            </Alert>
+          )}
+
+          <Card className="flex h-[calc(100dvh-21rem)] min-h-[480px] max-h-[780px] min-w-0 flex-col overflow-hidden p-0">
+            <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.05] px-3 py-3 sm:px-5">
+              <button
+                type="button"
+                onClick={() => setAutoMode((value) => !value)}
+                aria-pressed={autoMode}
+                className={cn(
+                  'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors',
+                  autoMode
+                    ? 'border-nexa-gold bg-nexa-gold text-nexa-black'
+                    : 'border-white/10 bg-white/[0.05] text-white/65 hover:border-nexa-gold/50 hover:text-white',
                 )}
+                title="Describe an automation and get a preview"
+              >
+                <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                {autoMode ? 'Automation mode: ON' : 'Create automation'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSpeakEnabled((value) => !value)}
+                disabled={!speechOutputSupported}
+                aria-pressed={speakEnabled}
+                className={cn(
+                  'inline-flex min-h-10 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                  speakEnabled
+                    ? 'border-nexa-gold bg-nexa-gold text-nexa-black'
+                    : 'border-white/10 bg-white/[0.05] text-white/65 hover:border-nexa-gold/50 hover:text-white',
+                )}
+                title="Read assistant replies aloud"
+              >
+                {speakEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">
+                  {speakEnabled ? 'Spoken replies: ON' : 'Spoken replies: OFF'}
+                </span>
+                <span className="sm:hidden">{speakEnabled ? 'Voice on' : 'Voice off'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={clearConversation}
+                disabled={messages.length === 0}
+                className="ml-auto inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-white/55 transition-colors hover:bg-nexa-gold/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Clear conversation</span>
+                <span className="sm:hidden">Clear</span>
+              </button>
+            </div>
 
-                {messages.map((message) => (
-                  <div
-                    key={message.id}
-                    className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}
+            {aiConfig?.configured && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-white/10 bg-white/[0.045] px-4 py-2 text-[11px] text-white/42 sm:px-5">
+                <span className="font-medium text-white/55">Provider: {aiConfig.provider}</span>
+                <span aria-hidden="true">·</span>
+                <span>Model: {aiConfig.model}</span>
+              </div>
+            )}
+
+            <div
+              ref={messagesContainerRef}
+              className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-white/[0.035] px-3 py-4 sm:px-5 sm:py-5"
+            >
+              {messages.length === 0 && (
+                <div className="flex min-h-full flex-col items-center justify-center px-2 py-6 text-center">
+                  <span
+                    className="flex h-14 w-14 items-center justify-center rounded-2xl border border-nexa-gold/35 bg-white/[0.05] text-gold-light shadow-premium"
+                    aria-hidden="true"
                   >
+                    <Bot className="h-6 w-6" strokeWidth={1.7} />
+                  </span>
+                  <h3 className="mt-4 font-display text-xl font-semibold tracking-[-0.03em] text-white">
+                    Ask NEXA about your smart home
+                  </h3>
+                  <p className="mt-1.5 max-w-md text-xs leading-relaxed text-white/55 sm:text-sm">
+                    Try one of these prompts, or describe what you want in your own words.
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    {QUICK_PROMPTS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        onClick={() => void sendMessage(prompt)}
+                        className="inline-flex min-h-10 items-center rounded-full border border-white/10 bg-white/[0.05] px-3.5 text-xs font-medium text-white/75 transition-colors hover:border-nexa-gold hover:bg-nexa-gold/10 hover:text-white"
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {messages.map((message) => {
+                const isUser = message.role === 'user';
+                const isSystem = message.role === 'system';
+                return (
+                  <div key={message.id} className={cn('flex', isUser ? 'justify-end' : 'justify-start')}>
                     <div
-                      className={`max-w-[90%] sm:max-w-[80%] rounded-2xl px-4 py-2.5 text-sm whitespace-pre-line break-words ${
-                        message.role === 'user'
-                          ? 'bg-indigo-600 text-white rounded-br-md'
-                          : message.role === 'system'
-                            ? 'bg-red-50 text-red-700 border border-red-200'
-                            : 'bg-gray-100 text-gray-900 rounded-bl-md'
-                      }`}
+                      className={cn(
+                        'max-w-[92%] whitespace-pre-line break-words rounded-[1.35rem] px-4 py-3 text-sm leading-relaxed sm:max-w-[82%]',
+                        isUser
+                          ? 'rounded-br-md bg-nexa-gold text-nexa-black shadow-gold-glow'
+                          : isSystem
+                            ? 'rounded-bl-md border border-nexa-gold/45 bg-nexa-gold/10 text-white'
+                            : 'rounded-bl-md border border-white/[0.08] bg-white/[0.05] text-white shadow-sm',
+                      )}
                     >
+                      {!isUser && !isSystem && (
+                        <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/42">
+                          <Bot className="h-3.5 w-3.5 text-gold-light" aria-hidden="true" />
+                          NEXA
+                        </div>
+                      )}
                       {message.text}
 
                       {message.proposals && message.proposals.length > 0 && (
-                        <div className="mt-3 rounded-xl bg-white border border-gray-200 p-3 text-gray-800">
-                          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+                        <div className="mt-3 rounded-xl border border-white/[0.08] bg-white/[0.05] p-3 text-white">
+                          <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/42">
                             Confirmation required
                           </p>
-                          <ul className="space-y-1">
+                          <ul className="space-y-1.5">
                             {message.proposals.map((proposal, index) => (
-                              <li key={`${proposal.entityId}-${index}`} className="flex items-center gap-2">
-                                <span className="w-2 h-2 rounded-full bg-amber-500" />
-                                <span className="font-medium">{proposal.entityName}</span>
-                                <span className="text-gray-500">{actionLabel(proposal)}</span>
+                              <li key={`${proposal.entityId}-${index}`} className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-nexa-gold" aria-hidden="true" />
+                                <span className="font-semibold">{proposal.entityName}</span>
+                                <span className="text-white/55">{actionLabel(proposal)}</span>
                               </li>
                             ))}
                           </ul>
                           {message.token ? (
-                            <div className="flex gap-2 mt-3">
-                              <button
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <Button
+                                size="sm"
                                 onClick={() => void confirmProposal(message.id, message.token as string)}
                                 disabled={executingId === message.id}
-                                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                                loading={executingId === message.id}
                               >
-                                {executingId === message.id ? 'Executing...' : 'Confirm & execute'}
-                              </button>
-                              <button
+                                {executingId === message.id ? 'Executing…' : 'Confirm & execute'}
+                              </Button>
+                              <Button
+                                variant="quiet"
+                                size="sm"
                                 onClick={() => cancelProposal(message.id)}
                                 disabled={executingId === message.id}
-                                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:opacity-50"
                               >
                                 Cancel
-                              </button>
+                              </Button>
                             </div>
                           ) : (
-                            <p className="text-xs text-gray-400 mt-2">
-                              {executingId === message.id ? 'Executing...' : 'No longer pending.'}
+                            <p className="mt-2 text-[11px] text-white/42">
+                              {executingId === message.id ? 'Executing…' : 'No longer pending.'}
                             </p>
                           )}
                         </div>
                       )}
 
                       {message.preview && (
-                        <div className="mt-3 rounded-xl bg-white border border-gray-200 p-3 text-gray-800">
-                          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+                        <div className="mt-3 rounded-xl border border-white/[0.08] bg-white/[0.05] p-3 text-white">
+                          <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/42">
                             Automation preview (not saved)
                           </p>
-                          <p className="font-semibold text-gray-900">{message.preview.name}</p>
+                          <p className="font-display text-sm font-semibold text-white">
+                            {message.preview.name}
+                          </p>
                           {message.preview.description && (
-                            <p className="text-xs text-gray-500 mt-0.5">{message.preview.description}</p>
+                            <p className="mt-0.5 text-xs text-white/55">{message.preview.description}</p>
                           )}
-                          <dl className="mt-2 space-y-1 text-xs">
+                          <dl className="mt-2.5 space-y-1.5 text-xs">
                             <div>
-                              <dt className="inline text-gray-500">Trigger: </dt>
-                              <dd className="inline">{triggerText(message.preview)}</dd>
+                              <dt className="inline font-semibold text-white/42">Trigger: </dt>
+                              <dd className="inline text-white/85">{triggerText(message.preview)}</dd>
                             </div>
                             <div>
-                              <dt className="inline text-gray-500">Conditions: </dt>
-                              <dd className="inline">
+                              <dt className="inline font-semibold text-white/42">Conditions: </dt>
+                              <dd className="inline text-white/85">
                                 {message.preview.conditions?.length
                                   ? message.preview.conditions
                                       .map((condition: any) =>
@@ -583,15 +731,15 @@ export const Assistant: React.FC = () => {
                                             : condition.type === 'sun'
                                               ? `sun ${condition.state}`
                                               : `${condition.type} ${condition.entityName || condition.entityId || ''} ${condition.state || ''}`
-                                              .trim()
-                                          )
+                                                  .trim(),
+                                      )
                                       .join('; ')
                                   : 'None'}
                               </dd>
                             </div>
                             <div>
-                              <dt className="inline text-gray-500">Actions: </dt>
-                              <dd className="inline">
+                              <dt className="inline font-semibold text-white/42">Actions: </dt>
+                              <dd className="inline text-white/85">
                                 {(message.preview.actions || [])
                                   .map((action: any) =>
                                     `${action.type.replace(/_/g, ' ')} ${action.entityName || action.entityId || ''}${
@@ -602,31 +750,33 @@ export const Assistant: React.FC = () => {
                               </dd>
                             </div>
                             <div>
-                              <dt className="inline text-gray-500">Cooldown: </dt>
-                              <dd className="inline">{message.preview.cooldownSeconds}s</dd>
+                              <dt className="inline font-semibold text-white/42">Cooldown: </dt>
+                              <dd className="inline text-white/85">{message.preview.cooldownSeconds}s</dd>
                             </div>
                             <div>
-                              <dt className="inline text-gray-500">State after save: </dt>
-                              <dd className="inline">Disabled (you must enable it in Automations)</dd>
+                              <dt className="inline font-semibold text-white/42">State after save: </dt>
+                              <dd className="inline text-white/85">Disabled (you must enable it in Automations)</dd>
                             </div>
                           </dl>
                           {message.warning && (
-                            <p className="mt-2 text-xs text-amber-700 bg-amber-50 rounded-lg px-2 py-1.5">
+                            <p className="mt-2.5 rounded-lg border border-nexa-gold/40 bg-nexa-gold/10 px-2.5 py-2 text-xs leading-relaxed text-white/75">
                               {message.warning}
                             </p>
                           )}
-                          <div className="flex gap-2 mt-3">
-                            <button
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <Button
+                              size="sm"
                               onClick={() => void savePreview(message.id, message.preview as AutomationRule)}
                               disabled={message.saved || executingId === message.id}
-                              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                              loading={executingId === message.id}
                             >
-                              {message.saved ? 'Saved' : executingId === message.id ? 'Saving...' : 'Save as disabled'}
-                            </button>
-                            <Link
-                              to="/automations"
-                              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 text-gray-700 hover:bg-gray-200"
-                            >
+                              {message.saved
+                                ? 'Saved'
+                                : executingId === message.id
+                                  ? 'Saving…'
+                                  : 'Save as disabled'}
+                            </Button>
+                            <Link to="/automations" className={buttonStyles('quiet', 'sm')}>
                               Open Automations
                             </Link>
                           </div>
@@ -634,454 +784,607 @@ export const Assistant: React.FC = () => {
                       )}
                     </div>
                   </div>
-                ))}
+                );
+              })}
 
-                {sending && (
-                  <div className="flex justify-start">
-                    <div className="bg-gray-100 rounded-2xl rounded-bl-md px-4 py-3 flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" />
-                      <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: '0.15s' }} />
-                      <span className="w-2 h-2 rounded-full bg-gray-400 animate-bounce" style={{ animationDelay: '0.3s' }} />
-                      <span className="text-xs text-gray-500 ml-1">
-                        {autoMode ? 'Generating automation...' : 'Thinking...'}
-                      </span>
-                    </div>
+              {sending && (
+                <div className="flex justify-start">
+                  <div className="flex items-center gap-1.5 rounded-[1.35rem] rounded-bl-md border border-white/[0.08] bg-white/[0.05] px-4 py-3 shadow-sm">
+                    <span className="h-2 w-2 animate-bounce rounded-full bg-nexa-gold" />
+                    <span
+                      className="h-2 w-2 animate-bounce rounded-full bg-nexa-gold"
+                      style={{ animationDelay: '0.15s' }}
+                    />
+                    <span
+                      className="h-2 w-2 animate-bounce rounded-full bg-nexa-gold"
+                      style={{ animationDelay: '0.3s' }}
+                    />
+                    <span className="ml-1.5 text-xs text-white/55">
+                      {autoMode ? 'Generating automation…' : 'Thinking…'}
+                    </span>
                   </div>
-                )}
-                <div ref={bottomRef} />
-              </div>
-
-              {(error || voiceError) && (
-                <div className="px-4 sm:px-5 pb-1">
-                  {error && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 mb-2">
-                      {error}
-                    </div>
-                  )}
-                  {voiceError && (
-                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                      {voiceError}
-                    </div>
-                  )}
                 </div>
               )}
+            </div>
 
-              <div className="border-t border-gray-100 p-3 sm:p-4">
-                {autoMode && (
-                  <p className="text-xs text-purple-600 mb-2">
-                    Automation mode: describe a rule, for example "When motion is detected in the bedroom after sunset, turn on the bedroom light."
-                  </p>
+            {(error || voiceError) && (
+              <div className="space-y-2 border-t border-white/10 bg-white/[0.05] px-3 pb-1 pt-3 sm:px-5">
+                {error && (
+                  <Alert role="alert">
+                    {error}
+                  </Alert>
                 )}
-                {listening && (
-                  <p className="text-xs text-indigo-600 mb-2">Listening... speak your command, then check the text before sending.</p>
-                )}
-                <div className="flex items-end gap-2">
-                  <button
-                    onClick={toggleVoice}
-                    className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
-                      listening ? 'bg-red-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                    } disabled:opacity-40`}
-                    title={
-                      speechSupported
-                        ? listening
-                          ? 'Stop voice input'
-                          : 'Start voice input'
-                        : 'Voice input not supported in this browser'
-                      }
-                    aria-label={listening ? 'Stop voice input' : 'Start voice input'}
-                  >
-                    {listening ? (
-                      <span className="w-3 h-3 rounded-sm bg-white" />
-                    ) : (
-                      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3zM19 10v2a7 7 0 01-14 0v-2M12 19v4m-4 0h8"
-                        />
-                      </svg>
-                    )}
-                  </button>
-                  <textarea
-                    value={input}
-                    onChange={(event) => setInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey) {
-                        event.preventDefault();
-                        void sendMessage();
-                      }
-                    }}
-                    rows={1}
-                    placeholder={
-                      autoMode
-                        ? 'Describe the automation you want...'
-                        : listening
-                          ? 'Recognized text appears here. Edit it, then send.'
-                          : 'Ask NEXA about your home...'
+                {voiceError && <Alert>{voiceError}</Alert>}
+              </div>
+            )}
+
+            <div className="border-t border-white/10 bg-white/[0.05] p-3 sm:p-4">
+              {autoMode && (
+                <p className="mb-2 rounded-xl border border-nexa-gold/30 bg-nexa-gold/10 px-3 py-2 text-[11px] leading-relaxed text-white/75">
+                  Automation mode: describe a rule, for example "When motion is detected in the bedroom
+                  after sunset, turn on the bedroom light."
+                </p>
+              )}
+              {listening && (
+                <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-white/75">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-nexa-gold" aria-hidden="true" />
+                  Listening… speak your command, then check the text before sending.
+                </p>
+              )}
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  className={cn(
+                    'flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                    listening
+                      ? 'border-nexa-gold bg-nexa-gold text-nexa-black'
+                      : 'border-white/10 bg-white/[0.05] text-white/65 hover:border-nexa-gold/50 hover:text-white',
+                  )}
+                  title={
+                    speechSupported
+                      ? listening
+                        ? 'Stop voice input'
+                        : 'Start voice input'
+                      : 'Voice input not supported in this browser'
+                  }
+                  aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+                >
+                  {listening ? (
+                    <Square className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Mic className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+                <label htmlFor="assistant-input" className="sr-only">
+                  Message NEXA
+                </label>
+                <textarea
+                  id="assistant-input"
+                  value={input}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                      event.preventDefault();
+                      void sendMessage();
                     }
-                    className="flex-1 resize-none px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent max-h-32"
-                  />
-                  <button
-                    onClick={() => void sendMessage()}
-                    disabled={sending || !input.trim()}
-                    className="shrink-0 px-4 h-10 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
-                  >
-                    {sending ? '...' : 'Send'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {tab === 'insights' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-lg font-semibold text-gray-900">Smart Home Insights</h3>
-                  <p className="text-xs text-gray-500">Last 7 days · Calculated from stored NEXA activity and Home Assistant states</p>
-                </div>
-                <button
-                  onClick={() => void loadInsights()}
-                  disabled={insightsLoading}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:opacity-50"
+                  }}
+                  rows={1}
+                  placeholder={
+                    autoMode
+                      ? 'Describe the automation…'
+                      : listening
+                        ? 'Recognized text — edit, then send'
+                        : 'Message NEXA…'
+                  }
+                  className="input max-h-32 min-h-[2.9rem] min-w-0 flex-1 resize-none py-2.5"
+                />
+                <Button
+                  onClick={() => void sendMessage()}
+                  disabled={sending || !input.trim()}
+                  size="icon"
+                  aria-label={sending ? 'Sending message' : 'Send message'}
+                  title="Send message"
                 >
-                  {insightsLoading ? 'Loading...' : 'Refresh'}
-                </button>
-              </div>
-
-              {insightsError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{insightsError}</div>
-              )}
-
-              {insightsLoading && !insights ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 animate-pulse">
-                  <div className="h-40 bg-gray-100 rounded-xl" />
-                  <div className="h-40 bg-gray-100 rounded-xl" />
-                  <div className="h-40 bg-gray-100 rounded-xl" />
-                  <div className="h-40 bg-gray-100 rounded-xl" />
-                </div>
-              ) : insights ? (
-                <>
-                  {!haAvailable && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-                      Home Assistant is not reachable. Device availability is missing; activity statistics are still shown.
-                    </div>
+                  {sending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Send className="h-4 w-4" aria-hidden="true" />
                   )}
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Daily summary</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 text-sm">
-                        <div><p className="text-gray-500 text-xs">Motion events</p><p className="font-semibold">{insights.dailySummary.motionEvents}</p></div>
-                        <div><p className="text-gray-500 text-xs">Light changes</p><p className="font-semibold">{insights.dailySummary.lightChanges}</p></div>
-                        <div><p className="text-gray-500 text-xs">Automation actions</p><p className="font-semibold">{insights.dailySummary.automationActions}</p></div>
-                        <div><p className="text-gray-500 text-xs">Unavailable events</p><p className="font-semibold">{insights.dailySummary.unavailableEvents}</p></div>
-                      </div>
-                      <p className="text-xs text-gray-400 mt-3">{insights.activitiesAnalyzed} activity records analyzed in {insights.periodDays} days</p>
-                    </div>
-
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Most frequently used lights</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      {insights.topLights.length === 0 ? (
-                        <p className="text-sm text-gray-400">No light activity recorded yet.</p>
-                      ) : (
-                        <ul className="space-y-1.5 text-sm">
-                          {insights.topLights.map((light) => (
-                            <li key={light.entityId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">{light.entityName}</span>
-                              <span className="font-semibold text-gray-900">{light.count}×</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Most active motion sensors</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      {insights.topMotionSensors.length === 0 ? (
-                        <p className="text-sm text-gray-400">No motion activity recorded yet.</p>
-                      ) : (
-                        <ul className="space-y-1.5 text-sm">
-                          {insights.topMotionSensors.map((sensor) => (
-                            <li key={sensor.entityId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">{sensor.entityName}</span>
-                              <span className="font-semibold text-gray-900">{sensor.count}×</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Device availability problems</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      {insights.unavailableDevices.length === 0 ? (
-                        <p className="text-sm text-gray-400">
-                          {haAvailable ? 'No devices are unavailable right now.' : 'Unavailable list needs Home Assistant.'}
-                        </p>
-                      ) : (
-                        <ul className="space-y-1.5 text-sm">
-                          {insights.unavailableDevices.map((device) => (
-                            <li key={device.entityId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">{device.entityName}</span>
-                              <span className="text-xs text-orange-600">{device.count} drop events</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Frequently triggered automations</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      {insights.frequentlyTriggeredAutomations.length === 0 ? (
-                        <p className="text-sm text-gray-400">No automation runs recorded yet.</p>
-                      ) : (
-                        <ul className="space-y-1.5 text-sm">
-                          {insights.frequentlyTriggeredAutomations.map((rule) => (
-                            <li key={rule.automationId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">{rule.automationName}</span>
-                              <span className="text-xs text-gray-500">
-                                {rule.executed} runs{rule.failed ? ` · ${rule.failed} failed` : ''}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className={cardClass()}>
-                      <div className="flex items-center justify-between mb-3">
-                        <h4 className="font-semibold text-gray-900">Unusual activity patterns</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Measured</span>
-                      </div>
-                      {insights.unusualActivity.length === 0 ? (
-                        <p className="text-sm text-gray-400">No unusual activity detected against the 7-day average.</p>
-                      ) : (
-                        <ul className="space-y-2 text-sm">
-                          {insights.unusualActivity.map((item, index) => (
-                            <li key={index} className="text-gray-700">
-                              {item.message}
-                              <span className="block text-xs text-gray-400">
-                                {item.events} events vs {item.averagePerHour} average per hour
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className={cardClass('border-purple-100')}>
-                    <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
-                      <div className="flex items-center gap-2">
-                        <h4 className="font-semibold text-gray-900">AI observations</h4>
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-100 text-purple-700">AI-generated</span>
-                      </div>
-                      <button
-                        onClick={() => void generateObservations()}
-                        disabled={observationsLoading || !configured}
-                        className="px-3 py-1.5 rounded-lg text-xs font-medium bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50"
-                      >
-                        {observationsLoading ? 'Analyzing...' : observations.length ? 'Regenerate' : 'Generate observations'}
-                      </button>
-                    </div>
-                    <p className="text-xs text-gray-500 mb-3">
-                      Written by the AI from the measured data above. These are observations, not measurements.
-                    </p>
-                    {observationsError && (
-                      <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 mb-2">{observationsError}</div>
-                    )}
-                    {!configured && (
-                      <p className="text-xs text-amber-700">AI provider is not configured, so observations are unavailable.</p>
-                    )}
-                    {observations.length > 0 && (
-                      <ul className="space-y-1.5 text-sm text-gray-700 list-disc pl-5">
-                        {observations.map((line, index) => (
-                          <li key={index}>{line}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-
-                  <div>
-                    <div className="flex items-center gap-2 mb-3">
-                      <h3 className="text-lg font-semibold text-gray-900">Intelligent suggestions</h3>
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-green-100 text-green-700">Based on measured data</span>
-                    </div>
-                    <p className="text-xs text-gray-500 mb-3">
-                      Suggestions are not applied automatically. Nothing in your home or automations changes unless you do it.
-                    </p>
-                    {suggestions.length === 0 ? (
-                      <div className={cardClass()}>
-                        <p className="text-sm text-gray-400">Not enough activity data yet. Suggestions appear after some device usage.</p>
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        {suggestions.map((suggestion) => (
-                          <div key={suggestion.id} className={cardClass()}>
-                            <h4 className="font-semibold text-gray-900">{suggestion.title}</h4>
-                            <p className="text-sm text-gray-600 mt-1">{suggestion.explanation}</p>
-                            <p className="text-xs text-gray-400 mt-2">Supporting data: {suggestion.supportingData}</p>
-                            <div className="mt-3 rounded-lg bg-indigo-50 px-3 py-2 text-xs text-indigo-800">
-                              <span className="font-semibold">Suggested action: </span>
-                              {suggestion.suggestedAction}
-                            </div>
-                            <Link
-                              to="/automations"
-                              className="inline-block mt-3 text-xs font-medium text-indigo-600 hover:text-indigo-800"
-                            >
-                              Go to Automations →
-                            </Link>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : null}
+                </Button>
+              </div>
             </div>
+          </Card>
+        </div>
+      )}
+
+      {tab === 'insights' && (
+        <div
+          role="tabpanel"
+          id="assistant-panel-insights"
+          aria-labelledby="assistant-tab-insights"
+          className="space-y-5"
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div className="min-w-0">
+              <h3 className="font-display text-xl font-semibold tracking-[-0.03em] text-white sm:text-2xl">
+                Smart home insights
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-white/45">
+                Last 7 days · Calculated from stored NEXA activity and Home Assistant states
+              </p>
+            </div>
+            <Button
+              variant="darkOutline"
+              size="sm"
+              onClick={() => void loadInsights()}
+              disabled={insightsLoading}
+              className="w-full sm:w-auto"
+            >
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', insightsLoading && 'animate-spin')}
+                aria-hidden="true"
+              />
+              {insightsLoading ? 'Loading…' : 'Refresh'}
+            </Button>
+          </div>
+
+          {insightsError && (
+            <Alert tone="dark" role="alert">
+              {insightsError}
+            </Alert>
           )}
 
-          {tab === 'energy' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-lg font-semibold text-gray-900">Energy Monitoring</h3>
-                  <p className="text-xs text-gray-500">Read from Home Assistant power and energy sensors</p>
+          {insightsLoading && !insights ? (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {[0, 1, 2, 3, 4, 5].map((item) => (
+                <div key={item} className="surface-dark space-y-3 p-5">
+                  <Skeleton tone="dark" className="h-4 w-1/2" />
+                  <Skeleton tone="dark" className="h-16 w-full" />
                 </div>
-                <button
-                  onClick={() => void loadEnergy()}
-                  disabled={energyLoading}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:opacity-50"
-                >
-                  {energyLoading ? 'Loading...' : 'Refresh'}
-                </button>
-              </div>
-
-              {energyError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{energyError}</div>
+              ))}
+            </div>
+          ) : insights ? (
+            <>
+              {!haAvailable && (
+                <Alert tone="dark">
+                  Home Assistant is not reachable. Device availability is missing; activity statistics
+                  are still shown.
+                </Alert>
               )}
 
-              {energyLoading && !energy ? (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 animate-pulse">
-                  <div className="h-28 bg-gray-100 rounded-xl" />
-                  <div className="h-28 bg-gray-100 rounded-xl" />
-                  <div className="h-28 bg-gray-100 rounded-xl" />
-                </div>
-              ) : energy ? (
-                !energy.available ? (
-                  <div className={cardClass()}>
-                    <div className="flex items-center gap-2 mb-2">
-                      <h4 className="font-semibold text-gray-900">Energy monitoring unavailable</h4>
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">No sensors</span>
-                    </div>
-                    <p className="text-sm text-gray-600">{energy.message}</p>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                <InsightCard title="Daily summary">
+                  <div className="grid grid-cols-2 gap-3">
+                    {[
+                      ['Motion events', insights.dailySummary.motionEvents],
+                      ['Light changes', insights.dailySummary.lightChanges],
+                      ['Automation actions', insights.dailySummary.automationActions],
+                      ['Unavailable events', insights.dailySummary.unavailableEvents],
+                    ].map(([label, value]) => (
+                      <div key={label} className="rounded-xl border border-white/[0.07] bg-white/[0.045] p-3">
+                        <p className="text-[10px] font-semibold uppercase leading-tight tracking-[0.1em] text-white/42">
+                          {label}
+                        </p>
+                        <p className="mt-1.5 font-display text-xl font-semibold leading-none tabular-nums tracking-[-0.03em] text-white">
+                          {value}
+                        </p>
+                      </div>
+                    ))}
                   </div>
-                ) : (
-                  <>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div className={cardClass()}>
-                        <p className="text-xs text-gray-500">Current power usage</p>
-                        <p className="text-2xl font-bold text-gray-900 mt-1">
-                          {energy.currentPowerW !== null ? `${energy.currentPowerW} W` : 'Not available'}
-                        </p>
-                      </div>
-                      <div className={cardClass()}>
-                        <p className="text-xs text-gray-500">Today (measured)</p>
-                        <p className="text-2xl font-bold text-gray-900 mt-1">
-                          {energy.todayKwh !== null ? `${energy.todayKwh} kWh` : 'Not enough samples'}
-                        </p>
-                      </div>
-                      <div className={cardClass()}>
-                        <p className="text-xs text-gray-500">This month (measured)</p>
-                        <p className="text-2xl font-bold text-gray-900 mt-1">
-                          {energy.monthKwh !== null ? `${energy.monthKwh} kWh` : 'Not enough samples'}
-                        </p>
-                      </div>
-                    </div>
+                  <p className="mt-3 text-[11px] leading-relaxed text-white/42">
+                    {insights.activitiesAnalyzed} activity records analyzed in {insights.periodDays} days
+                  </p>
+                </InsightCard>
 
-                    <div className={cardClass()}>
-                      <h4 className="font-semibold text-gray-900 mb-3">Device-wise power usage</h4>
+                <InsightCard title="Most frequently used lights">
+                  {insights.topLights.length === 0 ? (
+                    <EmptyInsight>No light activity recorded yet.</EmptyInsight>
+                  ) : (
+                    <ul className="space-y-2">
+                      {insights.topLights.map((light) => (
+                        <li key={light.entityId} className="flex items-center justify-between gap-3 text-sm">
+                          <span className="min-w-0 truncate text-white/75">{light.entityName}</span>
+                          <span className="shrink-0 font-semibold tabular-nums text-white">
+                            {light.count}×
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </InsightCard>
+
+                <InsightCard title="Most active motion sensors">
+                  {insights.topMotionSensors.length === 0 ? (
+                    <EmptyInsight>No motion activity recorded yet.</EmptyInsight>
+                  ) : (
+                    <ul className="space-y-2">
+                      {insights.topMotionSensors.map((sensor) => (
+                        <li key={sensor.entityId} className="flex items-center justify-between gap-3 text-sm">
+                          <span className="min-w-0 truncate text-white/75">{sensor.entityName}</span>
+                          <span className="shrink-0 font-semibold tabular-nums text-white">
+                            {sensor.count}×
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </InsightCard>
+
+                <InsightCard title="Device availability problems">
+                  {insights.unavailableDevices.length === 0 ? (
+                    <EmptyInsight>
+                      {haAvailable
+                        ? 'No devices are unavailable right now.'
+                        : 'Unavailable list needs Home Assistant.'}
+                    </EmptyInsight>
+                  ) : (
+                    <ul className="space-y-2">
+                      {insights.unavailableDevices.map((device) => (
+                        <li key={device.entityId} className="flex items-center justify-between gap-3 text-sm">
+                          <span className="min-w-0 truncate text-white/75">{device.entityName}</span>
+                          <span className="shrink-0 text-xs font-medium text-gold-light">
+                            {device.count} drop events
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </InsightCard>
+
+                <InsightCard title="Frequently triggered automations">
+                  {insights.frequentlyTriggeredAutomations.length === 0 ? (
+                    <EmptyInsight>No automation runs recorded yet.</EmptyInsight>
+                  ) : (
+                    <ul className="space-y-2">
+                      {insights.frequentlyTriggeredAutomations.map((rule) => (
+                        <li key={rule.automationId} className="flex items-start justify-between gap-3 text-sm">
+                          <span className="min-w-0 break-words text-white/75">{rule.automationName}</span>
+                          <span className="shrink-0 text-right text-[11px] leading-relaxed text-white/55">
+                            {rule.executed} runs{rule.failed ? ` · ${rule.failed} failed` : ''}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </InsightCard>
+
+                <InsightCard title="Unusual activity patterns">
+                  {insights.unusualActivity.length === 0 ? (
+                    <EmptyInsight>No unusual activity detected against the 7-day average.</EmptyInsight>
+                  ) : (
+                    <ul className="space-y-2.5">
+                      {insights.unusualActivity.map((item, index) => (
+                        <li key={index} className="text-sm leading-relaxed text-white/75">
+                          {item.message}
+                          <span className="mt-0.5 block text-[11px] text-white/42">
+                            {item.events} events vs {item.averagePerHour} average per hour
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </InsightCard>
+              </div>
+
+              <Card className="p-5 sm:p-6">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <span
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-nexa-gold/30 bg-nexa-gold/10 text-gold-light"
+                      aria-hidden="true"
+                    >
+                      <Sparkles className="h-5 w-5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="font-display text-base font-semibold text-white sm:text-lg">
+                          AI observations
+                        </h4>
+                        <Badge tone="dark">AI-generated</Badge>
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-white/55">
+                        Written by the AI from the measured data above. These are observations, not
+                        measurements.
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    variant="dark"
+                    size="sm"
+                    onClick={() => void generateObservations()}
+                    disabled={observationsLoading || !configured}
+                    loading={observationsLoading}
+                    className="w-full shrink-0 sm:w-auto"
+                  >
+                    {!observationsLoading && <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
+                    {observationsLoading
+                      ? 'Analyzing…'
+                      : observations.length
+                        ? 'Regenerate'
+                        : 'Generate observations'}
+                  </Button>
+                </div>
+
+                {observationsError && (
+                  <Alert role="alert" className="mt-4">
+                    {observationsError}
+                  </Alert>
+                )}
+                {!configured && (
+                  <Alert className="mt-4">
+                    AI provider is not configured, so observations are unavailable.
+                  </Alert>
+                )}
+                {observations.length > 0 && (
+                  <ul className="mt-4 space-y-2.5 rounded-2xl border border-white/[0.07] bg-white/[0.045] p-4">
+                    {observations.map((line, index) => (
+                      <li key={index} className="flex items-start gap-2.5 text-sm leading-relaxed text-white/85">
+                        <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-nexa-gold" aria-hidden="true" />
+                        <span className="min-w-0 break-words">{line}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
+
+              <section aria-label="Intelligent suggestions">
+                <div className="mb-3 flex flex-wrap items-center gap-2">
+                  <h3 className="font-display text-xl font-semibold tracking-[-0.03em] text-white sm:text-2xl">
+                    Intelligent suggestions
+                  </h3>
+                  <Badge tone="outline">Based on measured data</Badge>
+                </div>
+                <p className="mb-4 max-w-2xl text-xs leading-relaxed text-white/45">
+                  Suggestions are not applied automatically. Nothing in your home or automations
+                  changes unless you do it.
+                </p>
+                {suggestions.length === 0 ? (
+                  <Card className="p-5">
+                    <EmptyState
+                      icon={<Lightbulb className="h-5 w-5" aria-hidden="true" />}
+                      title="Not enough activity data yet"
+                      description="Suggestions appear after some device usage."
+                      className="py-6"
+                    />
+                  </Card>
+                ) : (
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    {suggestions.map((suggestion) => (
+                      <Card key={suggestion.id} className="flex flex-col p-5">
+                        <h4 className="font-display text-base font-semibold leading-snug text-white">
+                          {suggestion.title}
+                        </h4>
+                        <p className="mt-2 text-sm leading-relaxed text-white/65">{suggestion.explanation}</p>
+                        <p className="mt-2 break-words text-[11px] leading-relaxed text-white/42">
+                          Supporting data: {suggestion.supportingData}
+                        </p>
+                        <div className="surface-gold mt-3 p-3 text-xs leading-relaxed text-white/85">
+                          <span className="font-semibold text-white">Suggested action: </span>
+                          {suggestion.suggestedAction}
+                        </div>
+                        <Link
+                          to="/automations"
+                          className="mt-4 inline-flex min-h-10 items-center gap-1.5 text-xs font-semibold text-white/75 underline decoration-nexa-gold decoration-2 underline-offset-4 transition-colors hover:text-white"
+                        >
+                          Go to Automations
+                          <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Link>
+                      </Card>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          ) : null}
+        </div>
+      )}
+
+      {tab === 'energy' && (
+        <div
+          role="tabpanel"
+          id="assistant-panel-energy"
+          aria-labelledby="assistant-tab-energy"
+          className="space-y-5"
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div className="min-w-0">
+              <h3 className="font-display text-xl font-semibold tracking-[-0.03em] text-white sm:text-2xl">
+                Energy monitoring
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-white/45">
+                Read from Home Assistant power and energy sensors
+              </p>
+            </div>
+            <Button
+              variant="darkOutline"
+              size="sm"
+              onClick={() => void loadEnergy()}
+              disabled={energyLoading}
+              className="w-full sm:w-auto"
+            >
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', energyLoading && 'animate-spin')}
+                aria-hidden="true"
+              />
+              {energyLoading ? 'Loading…' : 'Refresh'}
+            </Button>
+          </div>
+
+          {energyError && (
+            <Alert tone="dark" role="alert">
+              {energyError}
+            </Alert>
+          )}
+
+          {energyLoading && !energy ? (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              {[0, 1, 2].map((item) => (
+                <div key={item} className="surface-dark space-y-3 p-5">
+                  <Skeleton tone="dark" className="h-3 w-24" />
+                  <Skeleton tone="dark" className="h-8 w-32" />
+                </div>
+              ))}
+            </div>
+          ) : energy ? (
+            !energy.available ? (
+              <Card className="p-5 sm:p-6">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="font-display text-base font-semibold text-white sm:text-lg">
+                    Energy monitoring unavailable
+                  </h4>
+                  <Badge tone="neutral">No sensors</Badge>
+                </div>
+                <p className="mt-2 text-sm leading-relaxed text-white/65">{energy.message}</p>
+              </Card>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4">
+                  <Card className="p-5">
+                    <p className="text-[10px] font-semibold uppercase leading-tight tracking-[0.12em] text-white/55">
+                      Current power usage
+                    </p>
+                    <p className="mt-3 break-words font-display text-2xl font-semibold leading-none tracking-[-0.04em] text-white sm:text-[1.75rem]">
+                      {energy.currentPowerW !== null ? `${energy.currentPowerW} W` : 'Not available'}
+                    </p>
+                    <p className="mt-2 text-[11px] text-white/42">Live from power sensors</p>
+                  </Card>
+                  <Card className="border-nexa-gold/35 bg-gradient-to-br from-nexa-gold/15 to-[#101010] p-5">
+                    <p className="text-[10px] font-semibold uppercase leading-tight tracking-[0.12em] text-white/55">
+                      Today (measured)
+                    </p>
+                    <p className="mt-3 break-words font-display text-2xl font-semibold leading-none tracking-[-0.04em] text-white sm:text-[1.75rem]">
+                      {energy.todayKwh !== null ? `${energy.todayKwh} kWh` : 'Not enough samples'}
+                    </p>
+                    <p className="mt-2 text-[11px] text-white/42">From NEXA recorded samples</p>
+                  </Card>
+                  <Card className="p-5">
+                    <p className="text-[10px] font-semibold uppercase leading-tight tracking-[0.12em] text-white/55">
+                      This month (measured)
+                    </p>
+                    <p className="mt-3 break-words font-display text-2xl font-semibold leading-none tracking-[-0.04em] text-white sm:text-[1.75rem]">
+                      {energy.monthKwh !== null ? `${energy.monthKwh} kWh` : 'Not enough samples'}
+                    </p>
+                    <p className="mt-2 text-[11px] text-white/42">From NEXA recorded samples</p>
+                  </Card>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  <Card className="min-w-0 p-5 sm:p-6">
+                    <h4 className="font-display text-base font-semibold text-white sm:text-lg">
+                      Device-wise power usage
+                    </h4>
+                    <div className="mt-4">
                       {energy.powerSensors.length === 0 ? (
-                        <p className="text-sm text-gray-400">No power sensors found. Only energy meters are present.</p>
+                        <EmptyInsight>No power sensors found. Only energy meters are present.</EmptyInsight>
                       ) : (
-                        <ul className="space-y-2 text-sm">
+                        <ul className="space-y-3.5">
                           {energy.powerSensors.map((sensor) => (
-                            <li key={sensor.entityId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">
-                                {sensor.name}
-                                {sensor.room ? <span className="text-gray-400"> · {sensor.room}</span> : null}
-                              </span>
-                              <span className="font-semibold text-gray-900">{sensor.watts} W</span>
+                            <li key={sensor.entityId} className="min-w-0">
+                              <div className="flex items-baseline justify-between gap-3 text-sm">
+                                <span className="min-w-0 truncate text-white/75">
+                                  {sensor.name}
+                                  {sensor.room ? <span className="text-white/42"> · {sensor.room}</span> : null}
+                                </span>
+                                <span className="shrink-0 font-semibold tabular-nums text-white">
+                                  {sensor.watts} W
+                                </span>
+                              </div>
+                              <div
+                                className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]"
+                                role="meter"
+                                aria-label={`${sensor.name} power usage`}
+                                aria-valuemin={0}
+                                aria-valuemax={energyMaxPower}
+                                aria-valuenow={sensor.watts}
+                              >
+                                <div
+                                  className="h-full rounded-full bg-gradient-to-r from-gold-600 to-nexa-gold transition-[width] duration-500"
+                                  style={{
+                                    width: `${Math.max(3, Math.min(100, (sensor.watts / energyMaxPower) * 100))}%`,
+                                  }}
+                                />
+                              </div>
                             </li>
                           ))}
                         </ul>
                       )}
                     </div>
+                  </Card>
 
-                    <div className={cardClass()}>
-                      <h4 className="font-semibold text-gray-900 mb-3">Daily energy usage (measured samples)</h4>
+                  <Card className="min-w-0 p-5 sm:p-6">
+                    <h4 className="font-display text-base font-semibold text-white sm:text-lg">
+                      Daily energy usage
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-white/42">Measured samples, in kWh</p>
+                    <div className="mt-4">
                       {energy.dailySeries.length === 0 ? (
-                        <p className="text-sm text-gray-400">No daily energy data yet. Keep the backend running to collect samples.</p>
+                        <EmptyInsight>
+                          No daily energy data yet. Keep the backend running to collect samples.
+                        </EmptyInsight>
                       ) : (
-                        <div className="flex items-end gap-2 h-40 overflow-x-auto">
-                          {energy.dailySeries.map((day) => {
-                            const max = Math.max(...energy.dailySeries.map((entry) => entry.kwh), 0.001);
-                            const height = Math.max(4, Math.round((day.kwh / max) * 120));
-                            return (
-                              <div key={day.date} className="flex flex-col items-center gap-1 min-w-[36px]">
-                                <span className="text-[10px] text-gray-500">{day.kwh}</span>
+                        <div className="rounded-2xl border border-white/[0.07] bg-white/[0.045] p-3 sm:p-4">
+                          <div
+                            className="flex h-48 items-end gap-2 overflow-x-auto pb-1"
+                            role="img"
+                            aria-label="Daily energy usage bar chart"
+                          >
+                            {energy.dailySeries.map((day) => {
+                              const height = Math.max(6, Math.round((day.kwh / energyMaxDaily) * 128));
+                              return (
                                 <div
-                                  className="w-6 rounded-t bg-gradient-to-t from-indigo-600 to-purple-500"
-                                  style={{ height }}
-                                  title={`${day.date}: ${day.kwh} kWh`}
-                                />
-                                <span className="text-[10px] text-gray-400">{day.date.slice(5)}</span>
-                              </div>
-                            );
-                          })}
+                                  key={day.date}
+                                  className="flex min-w-[1.9rem] flex-1 flex-col items-center justify-end gap-1.5"
+                                >
+                                  <span className="text-[10px] font-medium tabular-nums text-white/65">
+                                    {day.kwh}
+                                  </span>
+                                  <div
+                                    className="w-full max-w-[2rem] rounded-t-lg bg-gradient-to-t from-gold-600 via-nexa-gold to-gold-200"
+                                    style={{ height }}
+                                    title={`${day.date}: ${day.kwh} kWh`}
+                                  />
+                                  <span className="text-[10px] tabular-nums text-white/42">
+                                    {day.date.slice(5)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
-                      <p className="text-xs text-gray-400 mt-3">{energy.note}</p>
                     </div>
-
-                    {energy.energySensors.length > 0 && (
-                      <div className={cardClass()}>
-                        <h4 className="font-semibold text-gray-900 mb-3">Energy meters (current totals)</h4>
-                        <ul className="space-y-2 text-sm">
-                          {energy.energySensors.map((sensor) => (
-                            <li key={sensor.entityId} className="flex justify-between gap-2">
-                              <span className="text-gray-700 truncate">{sensor.name}</span>
-                              <span className="font-semibold text-gray-900">
-                                {sensor.totalKwh} {sensor.unit}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
+                    {energy.note && (
+                      <p className="mt-3 break-words text-[11px] leading-relaxed text-white/42">
+                        {energy.note}
+                      </p>
                     )}
-                  </>
-                )
-              ) : null}
-            </div>
-          )}
+                  </Card>
+                </div>
+
+                {energy.energySensors.length > 0 && (
+                  <Card className="min-w-0 p-5 sm:p-6">
+                    <h4 className="font-display text-base font-semibold text-white sm:text-lg">
+                      Energy meters
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-white/42">Current totals reported by Home Assistant</p>
+                    <ul className="mt-4 divide-y divide-white/10">
+                      {energy.energySensors.map((sensor) => (
+                        <li key={sensor.entityId} className="flex items-center justify-between gap-3 py-2.5">
+                          <span className="min-w-0 truncate text-sm text-white/75">{sensor.name}</span>
+                          <span className="shrink-0 text-sm font-semibold tabular-nums text-white">
+                            {sensor.totalKwh} {sensor.unit}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </Card>
+                )}
+              </>
+            )
+          ) : null}
         </div>
-      </main>
+      )}
     </div>
   );
 };
