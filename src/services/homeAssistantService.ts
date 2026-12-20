@@ -388,6 +388,8 @@ export interface HaEntity {
 export type ActivityType =
   | 'motion_detected'
   | 'motion_cleared'
+  | 'door_window_opened'
+  | 'door_window_closed'
   | 'light_on'
   | 'light_off'
   | 'device_unavailable'
@@ -652,10 +654,29 @@ export interface SystemStatus {
   ha: HaStatus;
 }
 
+export type DashboardVoltageStatus = 'online' | 'unavailable';
+
+export interface DashboardVoltageInfo {
+  online: boolean;
+  available: boolean;
+  status: DashboardVoltageStatus;
+  value: number | null;
+  displayValue: string | null;
+  unit: string;
+  entityId: string | null;
+  deviceId: string | null;
+  deviceName: string;
+  integration: string;
+  lastUpdated: string | null;
+  lastChanged: string | null;
+  message?: string;
+}
+
 export interface HaSummary {
   lights: { total: number; on: number; off: number; unavailable: number };
   motion: { total: number; active: number; clear: number; unavailable: number };
   devices: { total: number; available: number; unavailable: number };
+  voltage?: DashboardVoltageInfo | null;
   lastSync: string | null;
   generatedAt: string;
 }
@@ -1127,6 +1148,21 @@ export class HaApiClient {
     }
   }
 
+  // Keeps "history unavailable" separate from a real empty history so the
+  // dashboard never shows invented counts or empty-state data on a failed load.
+  async getActivityEventsResult(): Promise<{ available: boolean; events: ActivityEvent[] }> {
+    try {
+      const response = await authFetch(`${this.baseUrl}/api/activity`, { cache: 'no-store' });
+      if (!response.ok) throw new Error('Failed to fetch activity');
+      const data = await response.json();
+      if (!Array.isArray(data?.events)) throw new Error('Invalid activity response');
+      return { available: true, events: data.events };
+    } catch (error: any) {
+      console.error('Error fetching activity events:', error);
+      return { available: false, events: [] };
+    }
+  }
+
   async clearActivityEvents(): Promise<boolean> {
     const response = await authFetch(`${this.baseUrl}/api/activity`, { method: 'DELETE' });
     return response.ok;
@@ -1450,6 +1486,13 @@ export const toggleLight = async (entityId: string): Promise<{ success: boolean;
 
 export const getActivityEvents = async (): Promise<ActivityEvent[]> => {
   return haClient.getActivityEvents();
+};
+
+export const getActivityEventsResult = async (): Promise<{
+  available: boolean;
+  events: ActivityEvent[];
+}> => {
+  return haClient.getActivityEventsResult();
 };
 
 export const clearActivityEvents = async (): Promise<boolean> => {

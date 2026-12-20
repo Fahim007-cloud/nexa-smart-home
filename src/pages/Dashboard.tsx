@@ -3,7 +3,8 @@ import { Link } from 'react-router-dom';
 import {
   Activity,
   ArrowRight,
-  Cpu,
+  DoorClosed,
+  DoorOpen,
   Gauge,
   History,
   Lightbulb,
@@ -12,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ConnectionStatusIndicator } from '../components/ConnectionStatusIndicator';
+import { LiveVoltageCard } from '../components/LiveVoltageCard';
 import { MotionSensorStatus } from '../components/MotionSensorStatus';
 import { RoomDevices } from '../components/RoomDevices';
 import {
@@ -26,22 +28,82 @@ import {
   cn,
 } from '../components/ui';
 import { useAuth } from '../hooks/useAuth';
+import { useSystemStatus } from '../hooks/useSystemStatus';
 import {
   haClient,
   type LightState,
   type MotionSensorState,
   type ActivityEvent,
+  type ActivityType,
   type HaSummary,
   type EnergySummary,
+  type DashboardVoltageInfo,
   getLights,
   getMotionSensors,
   getSummary,
-  getActivityEvents,
+  getSensors,
+  getActivityEventsResult,
   toggleLight,
 } from '../services/homeAssistantService';
+import {
+  applyVoltageStateChange,
+  normalizeSummaryVoltage,
+  unavailableDashboardVoltage,
+  voltageFromSensorInventory,
+} from '../services/dashboardVoltage';
 
-function formatTime(timestamp: string): string {
-  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const RECENT_ACTIVITY_TYPES: ActivityType[] = [
+  'motion_detected',
+  'door_window_opened',
+  'door_window_closed',
+  'light_on',
+  'light_off',
+];
+
+const isRecentActivity = (event: ActivityEvent): boolean =>
+  RECENT_ACTIVITY_TYPES.includes(event.type);
+
+const activityStyle = (
+  type: ActivityType,
+): { icon: typeof Activity; iconBox: string } => {
+  switch (type) {
+    case 'motion_detected':
+      return {
+        icon: Activity,
+        iconBox: 'border-nexa-gold/35 bg-nexa-gold/10 text-gold-light',
+      };
+    case 'door_window_opened':
+      return {
+        icon: DoorOpen,
+        iconBox: 'border-nexa-gold/35 bg-nexa-gold/10 text-gold-light',
+      };
+    case 'door_window_closed':
+      return {
+        icon: DoorClosed,
+        iconBox: 'border-white/[0.08] bg-white/[0.04] text-white/50',
+      };
+    case 'light_on':
+      return {
+        icon: Lightbulb,
+        iconBox: 'border-nexa-gold/35 bg-nexa-gold/10 text-gold-light',
+      };
+    default:
+      return {
+        icon: Power,
+        iconBox: 'border-white/[0.08] bg-white/[0.04] text-white/50',
+      };
+  }
+};
+
+function formatActivityTimestamp(timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 const SkeletonStat: React.FC = () => (
@@ -52,12 +114,25 @@ const SkeletonStat: React.FC = () => (
   </div>
 );
 
+type ConnectionTone = 'connected' | 'connecting' | 'disconnected' | 'unknown';
+
+const connectionDotStyle: Record<ConnectionTone, string> = {
+  connected: 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]',
+  connecting: 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.55)]',
+  disconnected: 'bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.55)]',
+  unknown: 'bg-white/35',
+};
+
 export const Dashboard: React.FC = () => {
   const { email } = useAuth();
+  const systemStatus = useSystemStatus(10000);
+  const [now, setNow] = React.useState(() => new Date());
   const [lights, setLights] = React.useState<LightState[]>([]);
   const [sensors, setSensors] = React.useState<MotionSensorState[]>([]);
   const [summary, setSummary] = React.useState<HaSummary | null>(null);
+  const [voltage, setVoltage] = React.useState<DashboardVoltageInfo | null>(null);
   const [activities, setActivities] = React.useState<ActivityEvent[]>([]);
+  const [activityAvailable, setActivityAvailable] = React.useState(true);
   const [energy, setEnergy] = React.useState<EnergySummary | null>(null);
   const [automationSummary, setAutomationSummary] = React.useState<{
     total: number;
@@ -69,26 +144,52 @@ export const Dashboard: React.FC = () => {
   const [error, setError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  React.useEffect(() => {
     let active = true;
 
     const load = async () => {
       try {
-        const [fetchedLights, fetchedSensors, fetchedSummary, fetchedActivities, fetchedEnergy, fetchedAutomations] =
-          await Promise.all([
-            getLights(),
-            getMotionSensors(),
-            getSummary(),
-            getActivityEvents(),
-            haClient.getAiEnergy(),
-            haClient.getAutomationData().catch(() => null),
-          ]);
+        const [
+          fetchedLights,
+          fetchedSensors,
+          fetchedSummary,
+          fetchedActivity,
+          fetchedEnergy,
+          fetchedAutomations,
+        ] = await Promise.all([
+          getLights(),
+          getMotionSensors(),
+          getSummary(),
+          getActivityEventsResult(),
+          haClient.getAiEnergy(),
+          haClient.getAutomationData().catch(() => null),
+        ]);
 
+        if (!active) return;
+
+        let resolvedVoltage = normalizeSummaryVoltage(fetchedSummary?.voltage);
+        if (!resolvedVoltage || (!resolvedVoltage.online && !resolvedVoltage.entityId)) {
+          try {
+            const sensorInventory = await getSensors();
+            if (!active) return;
+            resolvedVoltage = voltageFromSensorInventory(sensorInventory.sensors);
+          } catch {
+            if (!active) return;
+            resolvedVoltage = resolvedVoltage || unavailableDashboardVoltage();
+          }
+        }
         if (!active) return;
 
         setLights(fetchedLights);
         setSensors(fetchedSensors);
         setSummary(fetchedSummary);
-        setActivities(fetchedActivities.slice(0, 5));
+        setVoltage(resolvedVoltage);
+        setActivities(fetchedActivity.events.slice(0, 50));
+        setActivityAvailable(fetchedActivity.available);
         setEnergy(fetchedEnergy);
         setAutomationSummary(
           fetchedAutomations
@@ -104,6 +205,14 @@ export const Dashboard: React.FC = () => {
         if (!fetchedSummary && fetchedLights.length === 0 && fetchedSensors.length === 0) {
           setError('No Home Assistant data. Check the backend and Home Assistant connection.');
         }
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'No Home Assistant data. Check the backend and Home Assistant connection.',
+          );
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -117,11 +226,25 @@ export const Dashboard: React.FC = () => {
 
       setLastSync(timestamp);
 
+      setVoltage((prev) =>
+        applyVoltageStateChange(prev, {
+          entity_id,
+          new_state,
+          timestamp,
+          last_changed: data.last_changed,
+          attributes: data.attributes,
+        }),
+      );
+
       if (entityType === 'light') {
         setLights((prev) =>
           prev.map((light) => {
             if (light.id === entity_id || light.name === entity_name) {
-              return { ...light, state: new_state, available: new_state !== 'unavailable' };
+              return {
+                ...light,
+                state: new_state,
+                available: new_state !== 'unavailable',
+              };
             }
             return light;
           }),
@@ -154,7 +277,8 @@ export const Dashboard: React.FC = () => {
     });
 
     const unsubscribeActivity = haClient.onActivityEvent((event) => {
-      setActivities((prev) => [event, ...prev].slice(0, 5));
+      setActivities((prev) => [event, ...prev].slice(0, 50));
+      setActivityAvailable(true);
     });
 
     return () => {
@@ -175,29 +299,59 @@ export const Dashboard: React.FC = () => {
     }
   };
 
-  const hour = new Date().getHours();
+  const hour = now.getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   const rawName = email ? email.split('@')[0].split(/[._-]/)[0] : '';
   const firstName = rawName ? rawName.charAt(0).toUpperCase() + rawName.slice(1) : '';
 
   const lightsOn = lights.filter((light) => light.state === 'on').length;
   const lightsOff = lights.filter((light) => light.state === 'off').length;
-  const activeMotion = sensors.filter((sensor) => sensor.motionDetected).length;
-  const totalDevices =
-    summary?.devices.total ?? new Set([...lights.map((l) => l.id), ...sensors.map((s) => s.id)]).size;
+  const activeMotion = sensors.filter((sensor) => !sensor.unavailable && sensor.motionDetected).length;
 
   const syncLabel = lastSync
     ? new Date(lastSync).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : 'No data yet';
+
+  const homeConnection = React.useMemo((): { label: string; tone: ConnectionTone } => {
+    const system = systemStatus.status;
+    if (!system) {
+      return systemStatus.loading
+        ? { label: 'Home connecting', tone: 'connecting' }
+        : { label: 'Home status unavailable', tone: 'unknown' };
+    }
+    const backendOk = system.backend?.status === 'connected';
+    if (!backendOk) return { label: 'Backend disconnected', tone: 'disconnected' };
+    const ha = system.ha;
+    if (!ha?.configured) return { label: 'Home Assistant unavailable', tone: 'unknown' };
+    const restOk = ha.rest === 'connected';
+    const wsOk = ha.ws === 'connected';
+    if (restOk && wsOk) return { label: 'Home connected', tone: 'connected' };
+    if (ha.rest === 'disconnected' || ha.rest === 'error' || ha.ws === 'disconnected' || ha.ws === 'error') {
+      return { label: 'Home disconnected', tone: 'disconnected' };
+    }
+    return { label: 'Home degraded', tone: 'connecting' };
+  }, [systemStatus.status, systemStatus.loading]);
+
+  const recentActivities = React.useMemo(
+    () => activities.filter(isRecentActivity).slice(0, 5),
+    [activities],
+  );
 
   return (
     <div className="space-y-6 sm:space-y-7">
       <PageIntro
         eyebrow="Command centre"
         title={`${greeting}${firstName ? `, ${firstName}` : ''}.`}
-        description="Your home is connected and quietly working in the background. Here is the live picture."
+        description="A calm, live view of your home, connections and recent activity."
         actions={
           <>
+            <span className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white/70">
+              <span
+                className={cn('h-1.5 w-1.5 rounded-full', connectionDotStyle[homeConnection.tone])}
+                aria-hidden="true"
+              />
+              {homeConnection.label}
+            </span>
             <span className="inline-flex min-h-11 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-4 text-xs text-white/60">
               <span
                 className={cn(
@@ -206,7 +360,7 @@ export const Dashboard: React.FC = () => {
                 )}
                 aria-hidden="true"
               />
-              Synced {syncLabel}
+              Last sync {syncLabel}
             </span>
             <Link to="/assistant" className={buttonStyles('gold', 'md')}>
               <Sparkles className="h-4 w-4" aria-hidden="true" />
@@ -222,7 +376,7 @@ export const Dashboard: React.FC = () => {
         </Alert>
       )}
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:gap-5">
         {loading ? (
           <>
             <SkeletonStat />
@@ -232,12 +386,7 @@ export const Dashboard: React.FC = () => {
           </>
         ) : (
           <>
-            <StatCard
-              label="Connected devices"
-              value={totalDevices}
-              hint={summary ? `${summary.devices.available} available right now` : 'Across your home'}
-              icon={<Cpu className="h-4 w-4" />}
-            />
+            <LiveVoltageCard voltage={voltage} />
             <StatCard
               label="Lights on"
               value={lightsOn}
@@ -261,12 +410,15 @@ export const Dashboard: React.FC = () => {
         )}
       </div>
 
-      <div className="grid gap-4 lg:gap-5 xl:grid-cols-12">
-        <div className="xl:col-span-4">
-          <ConnectionStatusIndicator />
-        </div>
+      <ConnectionStatusIndicator
+        systemStatus={systemStatus}
+        connectedDevices={summary?.devices.total ?? null}
+        availableDevices={summary?.devices.available ?? null}
+        lastSyncOverride={lastSync}
+      />
 
-        <Card className="flex flex-col p-5 xl:col-span-5">
+      <div className="grid gap-4 lg:gap-5 xl:grid-cols-12">
+        <Card className="flex flex-col p-5 xl:col-span-8">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
               <span
@@ -277,7 +429,9 @@ export const Dashboard: React.FC = () => {
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-base font-semibold text-white">Recent activity</h3>
-                <p className="mt-0.5 text-[11px] text-white/55">The latest events from your home</p>
+                <p className="mt-0.5 text-[11px] text-white/55">
+                  Motion, door/window and light events from your home
+                </p>
               </div>
             </div>
             <Link
@@ -296,39 +450,49 @@ export const Dashboard: React.FC = () => {
                 <Skeleton className="h-12 w-full" />
                 <Skeleton className="h-12 w-full" />
               </div>
-            ) : activities.length === 0 ? (
+            ) : !activityAvailable ? (
               <EmptyState
                 icon={<History className="h-5 w-5" aria-hidden="true" />}
-                title="No activity recorded yet"
-                description="Motion and light changes will appear here as they happen."
+                title="Activity history unavailable"
+                description="Recent events cannot be loaded right now. Check the backend connection and try again."
+                className="py-7"
+              />
+            ) : recentActivities.length === 0 ? (
+              <EmptyState
+                icon={<History className="h-5 w-5" aria-hidden="true" />}
+                title="No recent activity"
+                description="Motion, door/window and lighting events will appear here as they happen."
                 className="py-7"
               />
             ) : (
               <ul className="divide-y divide-white/10">
-                {activities.map((activity) => {
-                  const activeEvent = [
-                    'light_on',
-                    'motion_detected',
-                    'device_available',
-                    'battery_low',
-                    'battery_critical',
-                    'battery_recovered',
-                    'system',
-                  ].includes(activity.type);
+                {recentActivities.map((activity) => {
+                  const style = activityStyle(activity.type);
+                  const Icon = style.icon;
                   return (
                     <li key={activity.id} className="flex items-start gap-3 py-3 first:pt-1 last:pb-0">
                       <span
                         className={cn(
-                          'mt-1.5 h-2 w-2 shrink-0 rounded-full',
-                          activeEvent ? 'bg-nexa-gold' : 'bg-white/20',
+                          'mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border',
+                          style.iconBox,
                         )}
                         aria-hidden="true"
-                      />
+                      >
+                        <Icon className="h-4 w-4" strokeWidth={1.9} />
+                      </span>
                       <div className="min-w-0 flex-1">
                         <p className="text-sm leading-snug text-white/85">{activity.description}</p>
-                        <p className="mt-1 text-[11px] text-white/42">
-                          {formatTime(activity.timestamp)}
-                          {activity.room ? ` · ${activity.room}` : ''}
+                        <p className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-white/50">
+                          <span className="font-medium text-white/70">{activity.entityName}</span>
+                          {activity.room && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{activity.room}</span>
+                            </>
+                          )}
+                        </p>
+                        <p className="mt-1 text-[11px] tabular-nums text-white/42">
+                          {formatActivityTimestamp(activity.timestamp)}
                         </p>
                       </div>
                     </li>
@@ -339,7 +503,7 @@ export const Dashboard: React.FC = () => {
           </div>
         </Card>
 
-        <div className="grid gap-4 sm:grid-cols-2 xl:col-span-3 xl:grid-cols-1">
+        <div className="grid gap-4 sm:grid-cols-2 xl:col-span-4 xl:grid-cols-1">
           <Card className="p-5">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5">

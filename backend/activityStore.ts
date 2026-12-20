@@ -4,6 +4,8 @@ import path from 'node:path';
 export type ActivityType =
   | 'motion_detected'
   | 'motion_cleared'
+  | 'door_window_opened'
+  | 'door_window_closed'
   | 'light_on'
   | 'light_off'
   | 'device_unavailable'

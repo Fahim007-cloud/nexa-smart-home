@@ -16,11 +16,13 @@ import {
 import {
   buildHaInventory,
   emptyRegistrySnapshot,
+  isDoorEntity,
   isMotionEntity,
   motionSensorsFromInventory,
   type HaInventory,
   type HaRegistrySnapshot,
 } from './haInventory.js';
+import { buildDashboardVoltage } from './dashboardVoltage.js';
 import {
   parseBatteryHistoryPoints,
   reconcileBatteryAlerts,
@@ -1549,6 +1551,33 @@ function buildEntityRoomResolver(
   };
 }
 
+// Resolve a room name for live state-change events using the same Area
+// registry precedence as the inventory routes.
+function roomForStateEvent(entityId: string, attributes: Record<string, any>): string {
+  const attributeRoom =
+    typeof attributes?.room === 'string' ? attributes.room.trim() : '';
+  const snapshot = registryCache.snapshot;
+  if (!hasRegistryData(snapshot)) return attributeRoom;
+  const reg = (snapshot.entities || []).find(
+    (entity: any) => entity?.entity_id === entityId,
+  );
+  const deviceId = typeof reg?.device_id === 'string' ? reg.device_id : '';
+  const device = deviceId
+    ? (snapshot.devices || []).find((item: any) => item?.id === deviceId)
+    : undefined;
+  const areaId =
+    (typeof reg?.area_id === 'string' && reg.area_id) ||
+    (typeof device?.area_id === 'string' && device.area_id) ||
+    '';
+  const area = areaId
+    ? (snapshot.areas || []).find(
+        (item: any) => (item?.area_id || item?.id) === areaId,
+      )
+    : undefined;
+  const mapped = typeof area?.name === 'string' ? area.name.trim() : '';
+  return mapped || attributeRoom;
+}
+
 async function getHaInventory(forceRegistry = false): Promise<HaInventory> {
   const [states, snapshot] = await Promise.all([
     fetchFromHA('/api/states'),
@@ -1930,7 +1959,7 @@ function handleStateChanged(payload: any): void {
   const batteryRelevant = isBatteryRelevantStateChange(String(entity_id), entityType, attributes);
   if (batteryRelevant) scheduleBatteryAlertEvaluation();
   const friendlyName = attributes.friendly_name || entity_id;
-  const room = attributes.room || '';
+  const room = roomForStateEvent(String(entity_id), attributes);
   const timestamp = new Date().toISOString();
   lastSync = timestamp;
 
@@ -1993,6 +2022,28 @@ function handleStateChanged(payload: any): void {
         room,
         state: newStateStr,
         description: `Motion cleared by ${friendlyName}`,
+      });
+    }
+  }
+
+  if (entityType === 'binary_sensor' && isDoorEntity(entity_id, attributes)) {
+    if (!wasUnavailable && newStateStr === 'on') {
+      recordActivityEvent({
+        type: 'door_window_opened',
+        entityId: entity_id,
+        entityName: friendlyName,
+        room,
+        state: newStateStr,
+        description: `${friendlyName} opened`,
+      });
+    } else if (!wasUnavailable && newStateStr === 'off') {
+      recordActivityEvent({
+        type: 'door_window_closed',
+        entityId: entity_id,
+        entityName: friendlyName,
+        room,
+        state: newStateStr,
+        description: `${friendlyName} closed`,
       });
     }
   }
@@ -2985,7 +3036,10 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
 // Device and light summary for the dashboard
 app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response) => {
   try {
-    const states = await fetchFromHA('/api/states');
+    const [states, snapshot] = await Promise.all([
+      fetchFromHA('/api/states'),
+      getRegistrySnapshot(),
+    ]);
     const isUnavailable = (state: any) => state.state === 'unavailable' || state.state === 'unknown';
     const lights = states.filter((state: any) => state.entity_id?.startsWith('light.'));
     const motionSensors = states.filter((state: any) =>
@@ -3005,21 +3059,23 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
       deviceDomains.has(String(state.entity_id).split('.')[0] ?? ''),
     );
 
-    // Trigger a cached registry refresh, then use real device-registry counts
-    // when available. Falls back to state-domain counts if registries are not ready.
-    void refreshRegistryCache(false);
+    // Use real device-registry counts and the real Maadi Tube Device voltage
+    // entity when registries are available. Fall back to state-domain counts
+    // and an unavailable voltage card if registries are not ready.
     let deviceSummary = {
       total: devices.length,
       available: devices.filter((device: any) => !isUnavailable(device)).length,
       unavailable: devices.filter(isUnavailable).length,
     };
-    if (hasRegistryData(registryCache.snapshot)) {
-      const inventory = buildHaInventory(states, registryCache.snapshot);
+    let voltage = buildDashboardVoltage(null);
+    if (hasRegistryData(snapshot)) {
+      const inventory = buildHaInventory(states, snapshot);
       deviceSummary = {
         total: inventory.counts.devices,
         available: inventory.counts.availableDevices,
         unavailable: inventory.counts.unavailableDevices,
       };
+      voltage = buildDashboardVoltage(inventory);
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -3039,6 +3095,7 @@ app.get('/api/ha/summary', requireHaConfig, async (_req: Request, res: Response)
           unavailable: motionSensors.filter(isUnavailable).length,
         },
         devices: deviceSummary,
+        voltage,
         lastSync,
         generatedAt: new Date().toISOString(),
       },

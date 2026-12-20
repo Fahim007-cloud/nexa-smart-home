@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   Battery,
+  DoorClosed,
+  DoorOpen,
   History,
   Lightbulb,
   Power,
@@ -26,6 +28,8 @@ type DateRange = 'today' | 'yesterday' | '7days' | 'all';
 const typeLabels: Record<ActivityType, string> = {
   motion_detected: 'Motion detected',
   motion_cleared: 'Motion cleared',
+  door_window_opened: 'Door/window opened',
+  door_window_closed: 'Door/window closed',
   light_on: 'Light on',
   light_off: 'Light off',
   device_unavailable: 'Device unavailable',
@@ -48,6 +52,16 @@ const typeStyles: Record<
   motion_cleared: {
     tone: 'neutral',
     icon: Activity,
+    iconBox: 'border-white/[0.07] bg-white/[0.05] text-white/42',
+  },
+  door_window_opened: {
+    tone: 'gold',
+    icon: DoorOpen,
+    iconBox: 'border-nexa-gold/40 bg-nexa-gold/10 text-gold-light',
+  },
+  door_window_closed: {
+    tone: 'neutral',
+    icon: DoorClosed,
     iconBox: 'border-white/[0.07] bg-white/[0.05] text-white/42',
   },
   light_on: {
@@ -313,7 +327,7 @@ export const ActivityHistory: React.FC = () => {
             title={events.length === 0 ? 'No activity recorded yet' : 'No activities match your filters'}
             description={
               events.length === 0
-                ? 'Motion and light changes from Home Assistant will appear here.'
+                ? 'Motion, door/window and light changes from Home Assistant will appear here.'
                 : hasFilters
                   ? 'Try another date range, type or search term.'
                   : 'Changes will appear here.'
