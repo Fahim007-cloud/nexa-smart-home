@@ -926,9 +926,10 @@ export const Automations: React.FC = () => {
 
         <div className="mt-5">
           {haLoading ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <Skeleton className="h-24 w-full rounded-2xl" />
-              <Skeleton className="h-24 w-full rounded-2xl" />
+            <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3">
+              {[0, 1, 2, 3].map((item) => (
+                <Skeleton key={item} className="h-[8rem] w-full rounded-2xl" />
+              ))}
             </div>
           ) : haAutomations.length === 0 ? (
             <EmptyState
@@ -938,21 +939,18 @@ export const Automations: React.FC = () => {
               className="py-8"
             />
           ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3">
               {haAutomations.map((automation) => (
                 <div
                   key={automation.id}
                   className={cn(
-                    'rounded-2xl border p-4 transition-colors',
+                    'flex min-w-0 flex-col rounded-2xl border p-3 transition-colors sm:p-4',
                     automation.enabled
                       ? 'border-nexa-gold/30 bg-nexa-gold/10'
                       : 'border-white/[0.08] bg-white/[0.045]',
                   )}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <h4 className="min-w-0 break-words text-sm font-semibold text-white">
-                      {automation.name}
-                    </h4>
+                  <div className="flex items-center justify-end gap-2">
                     <Badge tone={automation.enabled ? 'gold' : 'neutral'}>
                       {automation.state === 'unavailable'
                         ? 'Unavailable'
@@ -961,10 +959,18 @@ export const Automations: React.FC = () => {
                           : 'Disabled'}
                     </Badge>
                   </div>
-                  <p className="mt-2 text-xs text-white/55">State: {automation.state}</p>
-                  <p className="mt-0.5 text-xs text-white/55">
-                    Last triggered: {formatDateTime(automation.lastTriggered)}
-                  </p>
+                  <h4
+                    className="mt-2 line-clamp-3 break-words text-xs font-semibold leading-snug text-white sm:text-sm"
+                    title={automation.name}
+                  >
+                    {automation.name}
+                  </h4>
+                  <div className="mt-2 space-y-0.5 text-[10px] leading-snug text-white/55 sm:text-xs">
+                    <p className="break-words">State: {automation.state}</p>
+                    <p className="break-words">
+                      Last triggered: {formatDateTime(automation.lastTriggered)}
+                    </p>
+                  </div>
                 </div>
               ))}
             </div>

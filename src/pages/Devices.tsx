@@ -235,9 +235,9 @@ export const Devices: React.FC = () => {
 
           <div className="mt-5">
             {loading ? (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 2xl:grid-cols-3">
                 {[0, 1, 2, 3, 4, 5].map((item) => (
-                  <Skeleton key={item} className="h-[10.5rem] w-full rounded-[1.65rem]" />
+                  <Skeleton key={item} className="h-[9.5rem] w-full rounded-2xl" />
                 ))}
               </div>
             ) : lights.length === 0 ? (
@@ -262,7 +262,7 @@ export const Devices: React.FC = () => {
                 }
               />
             ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 2xl:grid-cols-3">
                 {filteredLights.map((light) => (
                   <LightControlCard key={light.id} light={light} />
                 ))}
@@ -287,9 +287,9 @@ export const Devices: React.FC = () => {
 
           <div className="mt-4">
             {loading ? (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-1">
+              <div className="grid grid-cols-1 gap-2 min-[360px]:grid-cols-2 sm:gap-2.5 xl:grid-cols-1">
                 {[0, 1, 2, 3].map((item) => (
-                  <Skeleton key={item} className="h-[4.25rem] w-full" />
+                  <Skeleton key={item} className="h-[6.5rem] w-full rounded-2xl" />
                 ))}
               </div>
             ) : rooms.length === 0 ? (
@@ -300,7 +300,7 @@ export const Devices: React.FC = () => {
                 className="py-7"
               />
             ) : (
-              <ul className="space-y-2.5">
+              <ul className="grid grid-cols-1 gap-2 min-[360px]:grid-cols-2 sm:gap-2.5 xl:grid-cols-1">
                 {rooms.map((room) => {
                   const roomOn = lights.some((light) => light.room === room.name && light.state === 'on');
                   const roomBatteries = batteries.filter((battery) => battery.room === room.name);
@@ -315,64 +315,69 @@ export const Devices: React.FC = () => {
                   return (
                     <li
                       key={room.id}
-                      className="flex items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.05] px-4 py-3"
+                      className="flex min-w-0 flex-col rounded-2xl border border-white/[0.07] bg-white/[0.05] p-3"
                     >
-                      <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex items-center justify-between gap-2">
                         <span
                           className={cn(
-                            'flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border',
+                            'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border sm:h-8 sm:w-8 sm:rounded-xl',
                             roomOn
                               ? 'border-nexa-gold/40 bg-nexa-gold/10 text-gold-light'
                               : 'border-white/[0.07] bg-white/[0.05] text-white/42',
                           )}
                           aria-hidden="true"
                         >
-                          <Home className="h-4 w-4" />
+                          <Home className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                         </span>
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-white">{room.name}</p>
-                          <p className="mt-0.5 text-[11px] text-white/55">
-                            {room.devices?.length || 0} device{(room.devices?.length || 0) === 1 ? '' : 's'}
-                          </p>
-                          {roomBatteries.length > 0 && lowestBattery && batteryMeta && (
-                            <p className="mt-1 flex items-center gap-1.5 text-[11px] text-white/50">
-                              <Battery
-                                className={cn('h-3 w-3 shrink-0', batteryMeta.text)}
-                                aria-hidden="true"
-                              />
-                              {lowestBattery.percentage !== null ? (
-                                <span className={batteryMeta.text}>
-                                  {formatBatteryPercentage(lowestBattery.percentage)} ·{' '}
-                                  {batteryMeta.label}
-                                </span>
-                              ) : (
-                                <span>Battery information unavailable</span>
-                              )}
-                              <span className="text-white/35">
-                                · {roomBatteries.length}{' '}
-                                {roomBatteries.length === 1 ? 'battery' : 'batteries'}
-                              </span>
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <span
-                        className={cn(
-                          'flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold',
-                          roomOn
-                            ? 'border-nexa-gold/40 bg-nexa-gold/10 text-white/75'
-                            : 'border-white/[0.08] bg-white/[0.05] text-white/42',
-                        )}
-                      >
                         <span
                           className={cn(
-                            'h-1.5 w-1.5 rounded-full',
-                            roomOn ? 'bg-nexa-gold' : 'bg-white/20',
+                            'flex shrink-0 items-center gap-1 rounded-full border px-2 py-1 text-[9px] font-semibold leading-none sm:gap-1.5 sm:px-2.5 sm:text-[10px]',
+                            roomOn
+                              ? 'border-nexa-gold/40 bg-nexa-gold/10 text-white/75'
+                              : 'border-white/[0.08] bg-white/[0.05] text-white/42',
                           )}
-                          aria-hidden="true"
-                        />
-                        {roomOn ? 'Lit' : 'Idle'}
-                      </span>
+                        >
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full',
+                              roomOn ? 'bg-nexa-gold' : 'bg-white/20',
+                            )}
+                            aria-hidden="true"
+                          />
+                          {roomOn ? 'Lit' : 'Idle'}
+                        </span>
+                      </div>
+                      <p
+                        className="mt-2 truncate text-xs font-medium text-white sm:text-sm"
+                        title={room.name}
+                      >
+                        {room.name}
+                      </p>
+                      <p className="mt-0.5 text-[10px] text-white/55 sm:text-[11px]">
+                        {room.devices?.length || 0} device{(room.devices?.length || 0) === 1 ? '' : 's'}
+                      </p>
+                      {roomBatteries.length > 0 && lowestBattery && batteryMeta && (
+                        <p className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1 text-[10px] leading-snug text-white/50">
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <Battery
+                              className={cn('h-3 w-3 shrink-0', batteryMeta.text)}
+                              aria-hidden="true"
+                            />
+                            {lowestBattery.percentage !== null ? (
+                              <span className={cn('break-words', batteryMeta.text)}>
+                                {formatBatteryPercentage(lowestBattery.percentage)} ·{' '}
+                                {batteryMeta.label}
+                              </span>
+                            ) : (
+                              <span className="break-words">Battery information unavailable</span>
+                            )}
+                          </span>
+                          <span className="shrink-0 text-white/35">
+                            · {roomBatteries.length}{' '}
+                            {roomBatteries.length === 1 ? 'battery' : 'batteries'}
+                          </span>
+                        </p>
+                      )}
                     </li>
                   );
                 })}

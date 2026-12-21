@@ -1197,7 +1197,7 @@ export const BatteryMonitor = () => {
               Select a room to filter the battery devices below.
             </p>
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 xl:grid-cols-4">
             {roomGroups.map((group) => {
               const meta = BATTERY_STATUS_META[group.lowest.status];
               const selected = roomFilter === group.value;
@@ -1211,36 +1211,40 @@ export const BatteryMonitor = () => {
                   }}
                   aria-pressed={selected}
                   className={cn(
-                    'card-hover flex min-w-0 flex-col rounded-2xl border bg-[#161616] p-4 text-left transition-colors',
+                    'card-hover flex min-w-0 flex-col rounded-2xl border bg-[#161616] p-3 text-left transition-colors sm:p-4',
                     selected
                       ? 'border-nexa-gold/55 ring-1 ring-nexa-gold/20'
                       : 'border-white/[0.07] hover:border-nexa-gold/35',
                   )}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-white">
-                      <MapPin className="h-3.5 w-3.5 shrink-0 text-gold-light" aria-hidden="true" />
-                      <span className="truncate">{group.roomName}</span>
-                    </span>
-                    <span className="shrink-0 text-[11px] text-white/40">
-                      {group.devices.length} device{group.devices.length === 1 ? '' : 's'}
-                    </span>
-                  </div>
-                  <div className="mt-3 flex items-center gap-2">
+                  <span
+                    className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-white sm:text-sm"
+                    title={group.roomName}
+                  >
+                    <MapPin className="h-3.5 w-3.5 shrink-0 text-gold-light" aria-hidden="true" />
+                    <span className="truncate">{group.roomName}</span>
+                  </span>
+                  <span className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
                     {group.lowest.percentage !== null ? (
-                      <span className={cn('font-display text-xl font-semibold', meta.text)}>
+                      <span
+                        className={cn(
+                          'font-display text-lg font-semibold leading-none sm:text-xl',
+                          meta.text,
+                        )}
+                      >
                         {formatBatteryPercentage(group.lowest.percentage)}
                       </span>
                     ) : (
-                      <span className="text-xs font-medium text-white/55">
+                      <span className="text-[11px] font-medium leading-snug text-white/55">
                         Battery information unavailable
                       </span>
                     )}
                     <BatteryBadge status={group.lowest.status} />
-                  </div>
-                  <p className="mt-1.5 break-words text-[11px] text-white/40">
-                    Lowest battery: {group.lowest.deviceName}
-                  </p>
+                  </span>
+                  <span className="mt-1.5 break-words text-[10px] leading-snug text-white/40 sm:text-[11px]">
+                    {group.devices.length} device{group.devices.length === 1 ? '' : 's'} · Lowest
+                    battery: {group.lowest.deviceName}
+                  </span>
                 </button>
               );
             })}

@@ -465,7 +465,7 @@ export const Dashboard: React.FC = () => {
         </div>
       </Card>
 
-      <Card className="p-5">
+      <Card className="p-4 sm:p-5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <span
@@ -492,10 +492,10 @@ export const Dashboard: React.FC = () => {
 
         <div className="mt-4">
           {loading ? (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
+            <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 xl:grid-cols-3">
+              {[0, 1, 2, 3].map((item) => (
+                <Skeleton key={item} className="h-[5.5rem] w-full" />
+              ))}
             </div>
           ) : sensors.length === 0 ? (
             <EmptyState
@@ -505,7 +505,7 @@ export const Dashboard: React.FC = () => {
               className="py-6"
             />
           ) : (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 xl:grid-cols-3">
               {sensors.map((sensor) => (
                 <MotionSensorStatus key={sensor.id} sensor={sensor} />
               ))}

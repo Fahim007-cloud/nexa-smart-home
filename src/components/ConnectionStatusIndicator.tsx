@@ -40,12 +40,18 @@ interface StatusItemProps {
   value: string;
   tone: Tone;
   hint?: string;
+  className?: string;
 }
 
-const StatusItem: React.FC<StatusItemProps> = ({ label, value, tone, hint }) => {
+const StatusItem: React.FC<StatusItemProps> = ({ label, value, tone, hint, className }) => {
   const style = toneStyles[tone];
   return (
-    <div className="min-w-0 rounded-2xl border border-white/[0.07] bg-white/[0.035] px-3.5 py-3">
+    <div
+      className={cn(
+        'min-w-0 rounded-2xl border border-white/[0.07] bg-white/[0.035] px-3 py-2.5 sm:px-3.5 sm:py-3',
+        className,
+      )}
+    >
       <p className="flex items-start gap-2 text-[10px] font-semibold uppercase leading-tight tracking-[0.1em] text-white/45">
         <span className={cn('mt-1 h-1.5 w-1.5 shrink-0 rounded-full', style.dot)} aria-hidden="true" />
         <span className="min-w-0 break-words">{label}</span>
@@ -159,7 +165,7 @@ const ConnectionStatusCard: React.FC<{
         </Button>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="mt-4 grid grid-cols-1 gap-2 min-[360px]:grid-cols-2 lg:grid-cols-5">
         <StatusItem label="Backend connection" value={backendValue} tone={backendTone} />
         <StatusItem label="Home Assistant REST" value={restValue} tone={restTone} />
         <StatusItem label="Home Assistant WebSocket" value={wsValue} tone={wsTone} />
@@ -173,6 +179,7 @@ const ConnectionStatusCard: React.FC<{
           label="Last synchronisation"
           value={lastSyncLabel}
           tone={lastSync ? 'connected' : 'unknown'}
+          className="min-[360px]:col-span-2 lg:col-span-1"
         />
       </div>
 

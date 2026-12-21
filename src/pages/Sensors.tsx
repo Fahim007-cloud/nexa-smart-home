@@ -4,6 +4,7 @@ import {
   Activity,
   Battery,
   CheckCircle2,
+  ChevronDown,
   CircleDot,
   Clock,
   Cpu,
@@ -415,6 +416,11 @@ function DetectionDeviceCard({ kind, group, batteryThresholds }: DetectionDevice
   }));
   const statusRows = sensors.length === 1 ? states[0] : null;
   const anyActive = states.some((item) => item.meta.active);
+  const summaryMeta =
+    states.find((item) => item.meta.active)?.meta ?? (states[0]?.meta || null);
+  const summaryLabel = summaryMeta?.label ?? badge.label;
+  const summaryActive = Boolean(summaryMeta?.active);
+  const summaryClear = summaryLabel === 'Clear' || summaryLabel === 'Closed';
   const statusLabel = isMotion ? 'Motion status' : 'Door status';
   const entityLabel = isMotion ? 'motion' : 'door';
   const StatusIcon = isMotion ? Activity : DoorOpen;
@@ -444,12 +450,11 @@ function DetectionDeviceCard({ kind, group, batteryThresholds }: DetectionDevice
     batteryStatus !== null ||
     batteryPercentage !== null ||
     allSensors.some((sensor) => sensor.battery || sensor.category === 'battery');
-  const batteryInfoLabel = batteryInfo ? batteryUnavailableLabel(batteryInfo) : '';
   const batteryPercentText =
     batteryPercentage !== null
       ? formatBatteryPercentage(batteryPercentage)
       : hasBatteryInfo
-        ? batteryInfoLabel || 'Unavailable'
+        ? 'Unavailable'
         : 'Not reported';
   const batteryHealthText = batteryStatus
     ? BATTERY_STATUS_META[batteryStatus].label
@@ -480,7 +485,7 @@ function DetectionDeviceCard({ kind, group, batteryThresholds }: DetectionDevice
       data-device-id={group.deviceId || undefined}
       data-detection-card={kind}
       className={cn(
-        'card-hover relative flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-[#161616] p-4 sm:p-5',
+        'card-hover relative flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-[#161616] p-3 sm:p-4',
         anyActive
           ? 'border-amber-400/40'
           : availability === 'available'
@@ -495,215 +500,277 @@ function DetectionDeviceCard({ kind, group, batteryThresholds }: DetectionDevice
         />
       )}
 
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className={cn(
+            'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border bg-[#1d1d1d] sm:h-8 sm:w-8 sm:rounded-xl',
+            availability !== 'available'
+              ? 'border-white/[0.06] text-white/35'
+              : summaryActive
+                ? 'border-amber-400/30 text-amber-300'
+                : 'border-nexa-gold/25 text-gold-light',
+          )}
+          aria-hidden="true"
+        >
+          <StatusIcon className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.8} />
+        </span>
+        <span
+          data-detection-status={summaryLabel}
+          className={cn(
+            'inline-flex min-w-0 items-center gap-1 rounded-full border px-2 py-1 text-[9px] font-semibold leading-none sm:text-[10px]',
+            summaryActive
+              ? 'border-amber-400/35 bg-amber-400/10 text-amber-200'
+              : availability === 'available' && summaryClear
+                ? 'border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-300'
+                : 'border-white/10 bg-white/[0.04] text-white/60',
+          )}
+        >
           <span
             className={cn(
-              'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border bg-[#1d1d1d]',
-              availability !== 'available'
-                ? 'border-white/[0.06] text-white/35'
-                : anyActive
-                  ? 'border-amber-400/30 text-amber-300'
-                  : 'border-nexa-gold/25 text-gold-light',
-            )}
-            aria-hidden="true"
-          >
-            <StatusIcon className="h-[1.15rem] w-[1.15rem]" strokeWidth={1.8} />
-          </span>
-          <div className="min-w-0">
-            <h4
-              className="break-words font-display text-sm font-semibold leading-snug text-white sm:text-[15px]"
-              title={group.name}
-            >
-              {group.name}
-            </h4>
-            <p className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-white/50">
-              {room && (
-                <>
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span className="break-words">{room}</span>
-                  </span>
-                  <span className="text-white/25" aria-hidden="true">
-                    ·
-                  </span>
-                </>
-              )}
-              <span className="break-words">{group.integration || 'Unknown integration'}</span>
-            </p>
-          </div>
-        </div>
-        <div className="flex shrink-0 flex-col items-end gap-1.5">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold uppercase leading-none tracking-[0.06em]',
-              badge.className,
-            )}
-          >
-            <span
-              className={cn(
-                'h-1.5 w-1.5 rounded-full',
-                availability === 'available'
+              'h-1.5 w-1.5 shrink-0 rounded-full',
+              summaryActive
+                ? 'bg-amber-400'
+                : availability === 'available' && summaryClear
                   ? 'bg-emerald-400'
                   : availability === 'unknown'
                     ? 'bg-amber-400'
                     : 'bg-white/25',
-              )}
-              aria-hidden="true"
-            />
-            {badge.label}
-          </span>
-          <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.06em] text-white/45">
-            {sensors.length} {entityLabel} sensor{sensors.length === 1 ? '' : 's'}
-          </span>
-        </div>
+            )}
+            aria-hidden="true"
+          />
+          <span className="truncate">{summaryLabel}</span>
+        </span>
       </div>
 
-      <div
-        className={cn(
-          'mt-4 rounded-2xl border px-4 py-3.5',
-          anyActive ? 'border-amber-400/25 bg-amber-400/[0.05]' : 'border-white/[0.06] bg-[#1d1d1d]',
-        )}
+      <h4
+        className="mt-2 line-clamp-2 break-words font-display text-[13px] font-semibold leading-snug text-white sm:mt-2.5 sm:text-[15px]"
+        title={group.name}
       >
-        <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-white/40">
-          {statusLabel}
-        </p>
-        {statusRows ? (
-          <div className="mt-1.5">
-            <p
-              className={cn(
-                'break-words font-display text-2xl font-semibold leading-tight tracking-[-0.03em]',
-                statusRows.meta.textClass,
-              )}
-            >
-              {statusRows.meta.label}
-            </p>
-            <p className="mt-1.5 break-words text-[11px] leading-snug text-white/45">
-              {primary.name}
-              {primary.deviceClass ? ` · ${primary.deviceClass.replace(/_/g, ' ')}` : ''}
-            </p>
-            {isMotion && lastDetected && (
-              <p className="mt-1 text-[11px] text-white/50">
-                Last detected:{' '}
-                <span className="text-white/75">{formatDateTime(lastDetected)}</span>
-              </p>
-            )}
-            {primary.availability === 'unavailable' && (
-              <p className="mt-1.5 text-[11px] leading-snug text-white/45">
-                Home Assistant reports this entity as unavailable.
-              </p>
-            )}
-            {primary.availability === 'unknown' && (
-              <p className="mt-1.5 text-[11px] leading-snug text-amber-300/80">
-                No valid state reported by Home Assistant.
-              </p>
-            )}
-          </div>
-        ) : (
-          <ul className="mt-2.5 space-y-2.5">
-            {states.map(({ sensor, meta }) => (
-              <li
-                key={sensor.entityId}
-                className="flex min-w-0 items-start justify-between gap-3 border-b border-white/[0.05] pb-2.5 last:border-b-0 last:pb-0"
-              >
-                <div className="min-w-0">
-                  <p className="break-words text-[11px] leading-snug text-white/55">
-                    {sensor.name}
-                    {sensor.deviceClass ? ` · ${sensor.deviceClass.replace(/_/g, ' ')}` : ''}
-                  </p>
-                  {isMotion && sensor.lastDetected && (
-                    <p className="mt-1 text-[11px] text-white/45">
-                      Last detected:{' '}
-                      <span className="text-white/70">{formatDateTime(sensor.lastDetected)}</span>
-                    </p>
-                  )}
-                  {sensor.availability === 'unavailable' && (
-                    <p className="mt-1 text-[11px] leading-snug text-white/45">
-                      Home Assistant reports this entity as unavailable.
-                    </p>
-                  )}
-                  {sensor.availability === 'unknown' && (
-                    <p className="mt-1 text-[11px] leading-snug text-amber-300/80">
-                      No valid state reported by Home Assistant.
-                    </p>
-                  )}
-                </div>
-                <span
-                  className={cn(
-                    'shrink-0 font-display text-base font-semibold leading-tight tracking-[-0.02em]',
-                    meta.textClass,
-                  )}
-                >
-                  {meta.label}
-                </span>
-              </li>
-            ))}
-          </ul>
+        {group.name}
+      </h4>
+      <p
+        className="mt-1 flex min-w-0 items-center gap-1 text-[10px] leading-snug text-white/45 sm:text-[11px]"
+        title={`${room || 'No room'} · ${group.integration || 'Unknown integration'}`}
+      >
+        {room && (
+          <>
+            <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="truncate">{room}</span>
+            <span className="shrink-0 text-white/25" aria-hidden="true">
+              ·
+            </span>
+          </>
         )}
+        <span className="min-w-0 truncate">{group.integration || 'Unknown integration'}</span>
+      </p>
+
+      <div className="mt-2 flex min-w-0 flex-col gap-0.5 text-[10px] leading-snug text-white/45 sm:mt-2.5 sm:gap-1 sm:text-[11px]">
+        {hasBatteryInfo && (
+          <p className="flex min-w-0 items-center gap-1">
+            <Battery className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 truncate">
+              Battery{' '}
+              <span className={cn('font-medium', batteryHealthClass)}>{batteryPercentText}</span>
+            </span>
+          </p>
+        )}
+        <p className="flex min-w-0 items-center gap-1" title={`Signal strength: ${signalText}`}>
+          <Wifi className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 truncate">
+            Signal <span className="font-medium text-white/70">{signalText}</span>
+          </span>
+        </p>
       </div>
 
-      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 rounded-2xl border border-white/[0.06] bg-[#1d1d1d] p-4 text-[11px] sm:grid-cols-3">
-        {room && (
-          <div className="min-w-0">
-            <dt className="text-white/40">Room</dt>
-            <dd className="mt-1 break-words text-white/80">{room}</dd>
-          </div>
-        )}
-        <div className="min-w-0">
-          <dt className="flex items-center gap-1 text-white/40">
-            <Battery className="h-3 w-3" aria-hidden="true" />
-            Battery
-          </dt>
-          <dd className="mt-1 break-words text-white/80">{batteryPercentText}</dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-white/40">Battery health</dt>
-          <dd
+      <details className="group mt-2.5 sm:mt-3">
+        <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.035] px-2.5 py-2 text-[11px] font-medium text-white/70 transition-colors hover:border-nexa-gold/35 hover:text-white [&::-webkit-details-marker]:hidden">
+          <span>View Details</span>
+          <ChevronDown
+            className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180"
+            aria-hidden="true"
+          />
+        </summary>
+
+        <div className="mt-2 space-y-2">
+          <div
             className={cn(
-              'mt-1 inline-flex items-center gap-1.5 break-words font-medium',
-              batteryHealthClass,
+              'rounded-xl border px-2.5 py-2.5',
+              anyActive
+                ? 'border-amber-400/25 bg-amber-400/[0.05]'
+                : 'border-white/[0.06] bg-[#1d1d1d]',
             )}
           >
-            <span
-              className={cn(
-                'h-1.5 w-1.5 shrink-0 rounded-full',
-                batteryStatus ? BATTERY_STATUS_META[batteryStatus].dot : 'bg-white/25',
-              )}
-              aria-hidden="true"
-            />
-            {batteryHealthText}
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="flex items-center gap-1 text-white/40">
-            <Wifi className="h-3 w-3" aria-hidden="true" />
-            Signal strength
-          </dt>
-          <dd className="mt-1 break-words text-white/80">{signalText}</dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="flex items-center gap-1 text-white/40">
-            <Gauge className="h-3 w-3" aria-hidden="true" />
-            LQI
-          </dt>
-          <dd className="mt-1 break-words text-white/80">{lqiText}</dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-white/40">Availability</dt>
-          <dd className="mt-1 break-words text-white/80">{availabilityText(availability)}</dd>
-        </div>
-        <div className="col-span-2 min-w-0 sm:col-span-3">
-          <dt className="flex items-center gap-1 text-white/40">
-            <Clock className="h-3 w-3" aria-hidden="true" />
-            Last activity
-          </dt>
-          <dd className="mt-1 break-words text-white/80">
-            {lastActivity ? formatDateTime(lastActivity) : 'Not reported'}
-          </dd>
-        </div>
-      </dl>
+            <p className="text-[9px] font-semibold uppercase tracking-[0.1em] text-white/40">
+              {statusLabel}
+            </p>
+            {statusRows ? (
+              <div className="mt-1.5">
+                <p
+                  className={cn(
+                    'break-words font-display text-base font-semibold leading-tight tracking-[-0.02em]',
+                    statusRows.meta.textClass,
+                  )}
+                >
+                  {statusRows.meta.label}
+                </p>
+                <p className="mt-1 break-words text-[10px] leading-snug text-white/45">
+                  {primary.name}
+                  {primary.deviceClass ? ` · ${primary.deviceClass.replace(/_/g, ' ')}` : ''}
+                </p>
+                {isMotion && lastDetected && (
+                  <p className="mt-1 text-[10px] leading-snug text-white/50">
+                    Last detected:{' '}
+                    <span className="text-white/75">{formatDateTime(lastDetected)}</span>
+                  </p>
+                )}
+                {primary.availability === 'unavailable' && (
+                  <p className="mt-1.5 text-[10px] leading-snug text-white/45">
+                    Home Assistant reports this entity as unavailable.
+                  </p>
+                )}
+                {primary.availability === 'unknown' && (
+                  <p className="mt-1.5 text-[10px] leading-snug text-amber-300/80">
+                    No valid state reported by Home Assistant.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <ul className="mt-2 space-y-2">
+                {states.map(({ sensor, meta }) => (
+                  <li
+                    key={sensor.entityId}
+                    className="min-w-0 border-b border-white/[0.05] pb-2 last:border-b-0 last:pb-0"
+                  >
+                    <div className="flex min-w-0 items-start justify-between gap-2">
+                      <p className="min-w-0 break-words text-[10px] leading-snug text-white/55">
+                        {sensor.name}
+                        {sensor.deviceClass ? ` · ${sensor.deviceClass.replace(/_/g, ' ')}` : ''}
+                      </p>
+                      <span
+                        className={cn(
+                          'shrink-0 font-display text-xs font-semibold leading-tight',
+                          meta.textClass,
+                        )}
+                      >
+                        {meta.label}
+                      </span>
+                    </div>
+                    {isMotion && sensor.lastDetected && (
+                      <p className="mt-1 text-[10px] leading-snug text-white/45">
+                        Last detected:{' '}
+                        <span className="text-white/70">{formatDateTime(sensor.lastDetected)}</span>
+                      </p>
+                    )}
+                    {sensor.availability === 'unavailable' && (
+                      <p className="mt-1 text-[10px] leading-snug text-white/45">
+                        Home Assistant reports this entity as unavailable.
+                      </p>
+                    )}
+                    {sensor.availability === 'unknown' && (
+                      <p className="mt-1 text-[10px] leading-snug text-amber-300/80">
+                        No valid state reported by Home Assistant.
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
 
-      <DeviceEntitiesPanel entities={entitiesForPanel} label="All device entities" />
+          <dl className="grid grid-cols-2 gap-x-3 gap-y-2.5 rounded-xl border border-white/[0.06] bg-[#1d1d1d] p-2.5 text-[10px] leading-snug">
+            {room && (
+              <div className="min-w-0">
+                <dt className="text-white/40">Room</dt>
+                <dd className="mt-0.5 break-words text-white/80">{room}</dd>
+              </div>
+            )}
+            <div className="min-w-0">
+              <dt className="text-white/40">Availability</dt>
+              <dd className="mt-0.5 break-words text-white/80">
+                {availabilityText(availability)}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="flex min-w-0 items-center gap-1 text-white/40">
+                <Battery className="h-3 w-3 shrink-0" aria-hidden="true" />
+                Battery
+              </dt>
+              <dd className="mt-0.5 break-words text-white/80">{batteryPercentText}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-white/40">Battery health</dt>
+              <dd
+                className={cn(
+                  'mt-0.5 inline-flex flex-wrap items-center gap-1 break-words font-medium',
+                  batteryHealthClass,
+                )}
+              >
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                    batteryStatus
+                      ? BATTERY_STATUS_META[batteryStatus].dot
+                      : 'bg-white/25',
+                  )}
+                  aria-hidden="true"
+                />
+                {batteryHealthText}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="flex min-w-0 items-center gap-1 text-white/40">
+                <Wifi className="h-3 w-3 shrink-0" aria-hidden="true" />
+                Signal strength
+              </dt>
+              <dd className="mt-0.5 break-words text-white/80">{signalText}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="flex min-w-0 items-center gap-1 text-white/40">
+                <Gauge className="h-3 w-3 shrink-0" aria-hidden="true" />
+                LQI
+              </dt>
+              <dd className="mt-0.5 break-words text-white/80">{lqiText}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-white/40">Integration</dt>
+              <dd className="mt-0.5 break-words text-white/80">
+                {group.integration || 'Not reported'}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-white/40">Sensors</dt>
+              <dd className="mt-0.5 break-words text-white/80">
+                {sensors.length} {entityLabel} sensor{sensors.length === 1 ? '' : 's'}
+              </dd>
+            </div>
+            <div className="col-span-2 min-w-0">
+              <dt className="text-white/40">Device ID</dt>
+              <dd className="mt-0.5 break-all font-mono text-[9px] text-white/75">
+                {group.deviceId || 'Not reported'}
+              </dd>
+            </div>
+            <div className="col-span-2 min-w-0">
+              <dt className="flex items-center gap-1 text-white/40">
+                <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                Last activity
+              </dt>
+              <dd className="mt-0.5 break-words text-white/80">
+                {lastActivity ? formatDateTime(lastActivity) : 'Not reported'}
+              </dd>
+            </div>
+            {isMotion && (
+              <div className="col-span-2 min-w-0">
+                <dt className="text-white/40">Last detected</dt>
+                <dd className="mt-0.5 break-words text-white/80">
+                  {lastDetected ? formatDateTime(lastDetected) : 'Not reported'}
+                </dd>
+              </div>
+            )}
+          </dl>
+
+          <DeviceEntitiesPanel entities={entitiesForPanel} label="All device entities" />
+        </div>
+      </details>
     </article>
   );
 }
@@ -1990,11 +2057,11 @@ export const Sensors = () => {
 
         <div className="mt-5">
           {loading ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {[0, 1, 2].map((item) => (
+            <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 xl:grid-cols-3">
+              {[0, 1, 2, 3].map((item) => (
                 <div
                   key={item}
-                  className="h-[27rem] animate-pulse rounded-2xl border border-white/[0.05] bg-[#1a1a1a]"
+                  className="h-[11.5rem] animate-pulse rounded-2xl border border-white/[0.05] bg-[#1a1a1a]"
                 />
               ))}
             </div>
@@ -2042,7 +2109,7 @@ export const Sensors = () => {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 xl:grid-cols-3">
                 {visibleGroups.map((group) => (
                   <DetectionDeviceCard
                     key={group.key}
