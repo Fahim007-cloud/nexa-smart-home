@@ -16,6 +16,9 @@ import {
   ALERT_MESSAGE_BY_TYPE,
   ALERT_SEVERITY_BY_TYPE,
   AUDIT_SEVERITY_BY_TYPE,
+  resolveAuditActorType,
+  resolveAuditCategory,
+  type AuditActorType,
   type AuditEvent,
   type AuditEventType,
   type AuditMetadataValue,
@@ -176,6 +179,8 @@ export interface AuditEventInput {
   req?: Request | AuditRequestLike | undefined;
   requestId?: string | undefined;
   actor?: string | undefined;
+  actorType?: AuditActorType | undefined;
+  reasonCode?: string | undefined;
   sessionJti?: string | undefined;
   sessionId?: string | undefined;
   clientIp?: string | undefined;
@@ -194,21 +199,31 @@ function buildAuditEvent(input: AuditEventInput): AuditEvent {
   const rawIp = input.clientIp ?? getRequestIp(req);
   const clientIp = rawIp ? protectClientIp(rawIp) : undefined;
   const resourceId = sanitizeOptional(input.resourceId, 128);
+  const metadata = sanitizeMetadata(input.metadata);
+  const actorType =
+    input.actorType ??
+    resolveAuditActorType({ actorType: req?.auth?.email || rawActor ? 'admin' : undefined, actor });
+  const rawReason =
+    input.reasonCode ?? (typeof metadata.reason === 'string' ? metadata.reason : undefined);
+  const reasonCode = sanitizeOptional(rawReason, 64);
 
   const event: AuditEvent = {
     id: newAuditId(),
     timestamp: new Date().toISOString(),
     eventType: input.eventType,
+    category: resolveAuditCategory({ eventType: input.eventType }),
     severity: AUDIT_SEVERITY_BY_TYPE[input.eventType],
     requestId,
+    actorType,
     action: sanitizeOptional(input.action, 80) || 'unknown',
     result: input.result,
-    metadata: sanitizeMetadata(input.metadata),
+    metadata,
   };
   if (actor) event.actor = actor;
   if (sessionId) event.sessionId = sessionId;
   if (clientIp) event.clientIp = clientIp;
   if (resourceId) event.resourceId = resourceId;
+  if (reasonCode) event.reasonCode = reasonCode;
   return event;
 }
 
@@ -240,15 +255,18 @@ function logInternalAlertError(error: unknown): void {
 // Safe serializers for API responses: explicit allow-list of fields, no raw
 // Redis keys or internal identifiers, and a second sanitization pass.
 export function serializeAuditEvent(event: AuditEvent): Record<string, unknown> {
+  const metadata = sanitizeMetadata(event.metadata);
   const out: Record<string, unknown> = {
     id: sanitizeOptional(event.id, 64) || '',
     timestamp: event.timestamp,
     eventType: event.eventType,
+    category: resolveAuditCategory(event),
     severity: event.severity,
     requestId: sanitizeOptional(event.requestId, 128) || '',
+    actorType: resolveAuditActorType(event),
     action: sanitizeOptional(event.action, 80) || 'unknown',
     result: event.result,
-    metadata: sanitizeMetadata(event.metadata),
+    metadata,
   };
   const actor = sanitizeOptional(event.actor, 254);
   if (actor) out.actor = actor;
@@ -256,6 +274,11 @@ export function serializeAuditEvent(event: AuditEvent): Record<string, unknown> 
   if (event.clientIp) out.clientIp = protectClientIp(event.clientIp);
   const resourceId = sanitizeOptional(event.resourceId, 128);
   if (resourceId) out.resourceId = resourceId;
+  const reasonCode = sanitizeOptional(
+    event.reasonCode ?? (typeof metadata.reason === 'string' ? metadata.reason : undefined),
+    64,
+  );
+  if (reasonCode) out.reasonCode = reasonCode;
   return out;
 }
 
@@ -277,38 +300,126 @@ export function serializeAlert(alert: SecurityAlert): Record<string, unknown> {
 // ===== Failure fallback and bounded pending queue =====
 
 const MAX_PENDING_EVENTS = 200;
-const pendingEvents: AuditEvent[] = [];
+const FLUSH_BATCH_SIZE = 20;
+const MAX_RETRY_ATTEMPTS = readEnvInt('AUDIT_RETRY_MAX_ATTEMPTS', 8, 1, 100);
+const RETRY_BASE_DELAY_MS = readEnvInt('AUDIT_RETRY_BASE_DELAY_MS', 500, 10, 60_000);
+const RETRY_MAX_DELAY_MS = readEnvInt('AUDIT_RETRY_MAX_DELAY_MS', 30_000, 10, 300_000);
+const MAX_PENDING_AGE_MS = readEnvInt('AUDIT_PENDING_MAX_AGE_MS', 15 * 60_000, 100, 86_400_000);
+const RETRY_PERIODIC_DELAY_MS = Math.max(RETRY_BASE_DELAY_MS, RETRY_MAX_DELAY_MS);
+
+interface PendingAuditEvent {
+  event: AuditEvent;
+  queuedAt: number;
+}
+
+const pendingEvents: PendingAuditEvent[] = [];
 let flushingPending = false;
+let retryTimer: NodeJS.Timeout | null = null;
+let retryAttempts = 0;
+let retryExhaustedLogged = false;
+
+function logExpiredPendingEvents(): void {
+  const now = Date.now();
+  if (pendingEvents.length === 0) return;
+  const remaining: PendingAuditEvent[] = [];
+  for (const entry of pendingEvents) {
+    if (now - entry.queuedAt > MAX_PENDING_AGE_MS) {
+      logAuditFallbackLine(entry.event, 'pending_retry_age_exceeded');
+    } else {
+      remaining.push(entry);
+    }
+  }
+  pendingEvents.splice(0, pendingEvents.length, ...remaining);
+}
 
 function trimPendingQueue(): void {
-  if (pendingEvents.length > MAX_PENDING_EVENTS) {
-    pendingEvents.splice(MAX_PENDING_EVENTS);
+  const excess = pendingEvents.length - MAX_PENDING_EVENTS;
+  if (excess > 0) {
+    // Keep the newest events within the existing memory bound, but never drop
+    // events without writing a safe fallback line first.
+    const dropped = pendingEvents.splice(0, excess);
+    for (const entry of dropped) {
+      logAuditFallbackLine(entry.event, 'pending_queue_overflow');
+    }
   }
 }
 
 function queuePendingEvent(event: AuditEvent): void {
-  pendingEvents.push(event);
+  pendingEvents.push({ event, queuedAt: Date.now() });
   trimPendingQueue();
+}
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+}
+
+function scheduleRetryFlush(): void {
+  logExpiredPendingEvents();
+  if (pendingEvents.length === 0) {
+    retryAttempts = 0;
+    retryExhaustedLogged = false;
+    clearRetryTimer();
+    return;
+  }
+  if (retryTimer) return;
+  let delay: number;
+  if (retryAttempts >= MAX_RETRY_ATTEMPTS) {
+    if (!retryExhaustedLogged) {
+      retryExhaustedLogged = true;
+      console.error(
+        JSON.stringify({
+          logKind: 'audit_pending_retry_exhausted',
+          pendingCount: pendingEvents.length,
+          timestamp: new Date().toISOString(),
+        }),
+      );
+    }
+    // Keep retrying at a safe slower interval after the exponential budget is
+    // spent so a non-connection store failure can still recover.
+    delay = RETRY_PERIODIC_DELAY_MS;
+  } else {
+    delay = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** retryAttempts);
+    retryAttempts += 1;
+  }
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void flushPendingEvents();
+  }, delay);
+  retryTimer.unref();
 }
 
 async function flushPendingEvents(): Promise<void> {
   if (flushingPending) return;
+  logExpiredPendingEvents();
+  if (pendingEvents.length === 0) {
+    retryAttempts = 0;
+    retryExhaustedLogged = false;
+    clearRetryTimer();
+    return;
+  }
   flushingPending = true;
+  let failed = false;
   try {
-    while (pendingEvents.length > 0) {
-      const batch = pendingEvents.splice(0, 20);
+    outer: while (pendingEvents.length > 0) {
+      logExpiredPendingEvents();
+      if (pendingEvents.length === 0) break;
+      const batch = pendingEvents.splice(0, FLUSH_BATCH_SIZE);
       for (let index = 0; index < batch.length; index += 1) {
-        const event = batch[index];
-        if (!event) continue;
+        const entry = batch[index];
+        if (!entry) continue;
         try {
-          await writeAuditEvent(event);
+          await writeAuditEvent(entry.event);
         } catch {
           pendingEvents.unshift(...batch.slice(index));
           trimPendingQueue();
-          return;
+          failed = true;
+          break outer;
         }
         try {
-          await processAlertRules(event);
+          await processAlertRules(entry.event);
         } catch (error) {
           logInternalAlertError(error);
         }
@@ -316,6 +427,17 @@ async function flushPendingEvents(): Promise<void> {
     }
   } finally {
     flushingPending = false;
+  }
+  if (failed) {
+    scheduleRetryFlush();
+    return;
+  }
+  if (pendingEvents.length === 0) {
+    retryAttempts = 0;
+    retryExhaustedLogged = false;
+    clearRetryTimer();
+  } else {
+    scheduleRetryFlush();
   }
 }
 
@@ -331,6 +453,7 @@ function fallbackStoreFailure(event: SecurityStoreFailureEvent): void {
   });
   queuePendingEvent(auditEvent);
   logAuditFallbackLine(auditEvent, 'security_store_unavailable');
+  scheduleRetryFlush();
 
   // Redis is not reachable, so this alert cannot be stored. Emit it as a safe
   // structured fallback line and optionally hand it to the disabled-by-default
@@ -348,6 +471,9 @@ function installAuditHooks(): void {
   hooksInstalled = true;
   onSecurityStoreFailure(fallbackStoreFailure);
   onSecurityStoreReady(() => {
+    retryAttempts = 0;
+    retryExhaustedLogged = false;
+    clearRetryTimer();
     void flushPendingEvents();
   });
 }
@@ -641,7 +767,14 @@ export async function recordAuditEvent(input: AuditEventInput): Promise<void> {
     // copy for replay after Redis recovers and emit a safe fallback line.
     queuePendingEvent(event);
     logAuditFallbackLine(event, 'storage_unavailable');
+    scheduleRetryFlush();
     return;
+  }
+
+  // A successful write is also a recovery signal: try to drain older pending
+  // events now instead of waiting for the retry timer.
+  if (pendingEvents.length > 0 && !flushingPending) {
+    void flushPendingEvents();
   }
 
   if (!input.skipAlerts) {

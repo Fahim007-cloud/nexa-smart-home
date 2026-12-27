@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import {
+  AUDIT_ACTOR_TYPES,
+  AUDIT_CATEGORIES,
   AUDIT_EVENT_TYPES,
+  AUDIT_RESULTS,
   AUDIT_SEVERITIES,
   SECURITY_ALERT_SEVERITIES,
   SECURITY_ALERT_TYPES,
@@ -582,6 +585,9 @@ export const auditEventsQuerySchema = z
   .object({
     eventType: z.enum(AUDIT_EVENT_TYPES, { error: 'Invalid event type' }).optional(),
     severity: z.enum(AUDIT_SEVERITIES, { error: 'Invalid severity' }).optional(),
+    category: z.enum(AUDIT_CATEGORIES, { error: 'Invalid category' }).optional(),
+    actorType: z.enum(AUDIT_ACTOR_TYPES, { error: 'Invalid actor type' }).optional(),
+    result: z.enum(AUDIT_RESULTS, { error: 'Invalid result' }).optional(),
     from: auditDateQuery.optional(),
     to: auditDateQuery.optional(),
     page: strictPositiveIntQuery(1, 100_000),

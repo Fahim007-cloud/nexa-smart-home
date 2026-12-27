@@ -540,8 +540,7 @@ export const Assistant: React.FC = () => {
         >
           {aiConfig && !aiConfig.configured && (
             <Alert tone="dark">
-              AI provider is not configured. Set AI_API_KEY (or BYTEPLUS_API_KEY) and AI_MODEL (or
-              BYTEPLUS_MODEL) in backend/.env, then restart the backend.
+              AI assistant is not configured. Ask an administrator to configure it before using chat.
             </Alert>
           )}
 
@@ -1113,7 +1112,7 @@ export const Assistant: React.FC = () => {
                 )}
                 {!configured && (
                   <Alert className="mt-4">
-                    AI provider is not configured, so observations are unavailable.
+                    AI assistant is not configured, so observations are unavailable.
                   </Alert>
                 )}
                 {observations.length > 0 && (

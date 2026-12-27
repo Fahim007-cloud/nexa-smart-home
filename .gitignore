@@ -25,9 +25,29 @@ dist-ssr
 
 # Environment variables (never commit secrets!)
 .env
+.env.*
+!.env.example
+
+# Backend TLS trust certificates: track only the public Supabase Root 2021 CA.
+backend/certs/*
+!backend/certs/prod-ca-2021.crt
 
 # Build artifacts
 *.tcbx
 
 # Local backend data (activity history)
 backend/data
+
+# Local tooling, preview screenshots and temporary review artifacts
+.agents/
+.claude/
+.firebase/
+.preview/
+.freebuff/
+skills-lock.json
+F4-audit-test.mjs
+F4-final-review.diff
+F4-final-review.txt
+
+# F5 TLS test generates temporary certificates outside the repository
+backend/scripts/fixtures/f5-tls/

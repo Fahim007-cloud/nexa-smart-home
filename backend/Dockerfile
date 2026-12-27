@@ -21,6 +21,8 @@ RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 FROM node-base AS runtime
 ENV NODE_ENV=production
+ENV DATABASE_SSL_CA_PATH=/app/certs/prod-ca-2021.crt
+ENV DATABASE_SSL_REJECT_UNAUTHORIZED=true
 
 # ca-certificates is required for Tailscale control-plane TLS and HTTPS calls to
 # Home Assistant. The runtime files and Tailscale state directories are writable
@@ -34,8 +36,12 @@ RUN apt-get update \
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
+COPY --chown=node:node migrations ./migrations
+COPY certs/prod-ca-2021.crt ./certs/prod-ca-2021.crt
 COPY --chown=node:node package.json start.sh ./
-RUN chmod 0755 /app/start.sh
+RUN chmod 0755 /app/start.sh \
+  && chmod 0555 /app/certs \
+  && chmod 0444 /app/certs/prod-ca-2021.crt
 
 USER node
 

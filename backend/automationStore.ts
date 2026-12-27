@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { getPostgresStore, markStoresLoaded, queuePersist, registerStoreBridge } from './database.js';
 
 export type TriggerType =
   | 'motion_detected'
@@ -144,7 +145,30 @@ function isValidAutomation(value: any): value is Automation {
   );
 }
 
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export async function loadAutomationStore(): Promise<void> {
+  const pg = getPostgresStore();
+  if (pg) {
+    try {
+      const loaded = await pg.loadAutomationState();
+      store = {
+        automations: loaded.automations,
+        schedules: loaded.schedules,
+        overrides: loaded.overrides,
+        history: loaded.history.slice(0, MAX_HISTORY),
+      };
+      console.log(
+        `Loaded ${store.automations.length} automation(s), ${store.schedules.length} schedule(s), ${store.overrides.length} override(s), ${store.history.length} history record(s) from PostgreSQL`,
+      );
+      markStoresLoaded();
+      return;
+    } catch {
+      console.warn('Persistence: could not load automation data from PostgreSQL; using JSON fallback');
+    }
+  }
   try {
     const raw = await fs.readFile(FILE, 'utf8');
     const parsed: any = JSON.parse(raw);
@@ -171,6 +195,7 @@ export async function loadAutomationStore(): Promise<void> {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT') console.error('Could not read the automation store:', error);
   }
+  markStoresLoaded();
 }
 
 export function getAutomations(): Automation[] {
@@ -188,6 +213,12 @@ export function upsertAutomation(input: Automation): Automation {
   } else {
     store.automations.push(input);
   }
+  const sortOrder = store.automations.findIndex((a) => a.id === input.id);
+  queuePersist({
+    type: 'automation.upsert',
+    automation: clone(input),
+    sortOrder: sortOrder < 0 ? store.automations.length : sortOrder,
+  });
   scheduleSave();
   return input;
 }
@@ -200,6 +231,14 @@ export function removeAutomation(id: string): boolean {
     ...o,
     automationIds: o.automationIds.filter((a) => a !== id),
   }));
+  queuePersist({ type: 'automation.delete', id });
+  store.overrides.forEach((override, overrideIndex) => {
+    queuePersist({
+      type: 'override.upsert',
+      override: clone(override),
+      sortOrder: overrideIndex,
+    });
+  });
   scheduleSave();
   return true;
 }
@@ -219,6 +258,12 @@ export function upsertSchedule(input: Schedule): Schedule {
   } else {
     store.schedules.push(input);
   }
+  const sortOrder = store.schedules.findIndex((s) => s.id === input.id);
+  queuePersist({
+    type: 'schedule.upsert',
+    schedule: clone(input),
+    sortOrder: sortOrder < 0 ? store.schedules.length : sortOrder,
+  });
   scheduleSave();
   return input;
 }
@@ -227,6 +272,7 @@ export function removeSchedule(id: string): boolean {
   const index = store.schedules.findIndex((s) => s.id === id);
   if (index < 0) return false;
   store.schedules.splice(index, 1);
+  queuePersist({ type: 'schedule.delete', id });
   scheduleSave();
   return true;
 }
@@ -247,6 +293,12 @@ export function addOverride(input: {
     existing.automationIds = Array.from(
       new Set([...existing.automationIds, ...input.automationIds]),
     );
+    const existingIndex = store.overrides.findIndex((o) => o.id === existing.id);
+    queuePersist({
+      type: 'override.upsert',
+      override: clone(existing),
+      sortOrder: existingIndex,
+    });
     scheduleSave();
     return existing;
   }
@@ -259,6 +311,11 @@ export function addOverride(input: {
     createdAt: new Date().toISOString(),
   };
   store.overrides.push(override);
+  queuePersist({
+    type: 'override.upsert',
+    override: clone(override),
+    sortOrder: store.overrides.length - 1,
+  });
   scheduleSave();
   return override;
 }
@@ -267,15 +324,21 @@ export function removeOverride(id: string): boolean {
   const index = store.overrides.findIndex((o) => o.id === id);
   if (index < 0) return false;
   store.overrides.splice(index, 1);
+  queuePersist({ type: 'override.delete', id });
   scheduleSave();
   return true;
 }
 
 export function pruneOverrides(): ManualOverride[] {
   const now = Date.now();
-  const before = store.overrides.length;
+  const removed = store.overrides.filter((o) => new Date(o.until).getTime() <= now);
   store.overrides = store.overrides.filter((o) => new Date(o.until).getTime() > now);
-  if (store.overrides.length !== before) scheduleSave();
+  if (removed.length > 0) {
+    for (const override of removed) {
+      queuePersist({ type: 'override.delete', id: override.id });
+    }
+    scheduleSave();
+  }
   return store.overrides;
 }
 
@@ -297,12 +360,14 @@ export function addHistory(input: {
   };
   store.history.unshift(entry);
   if (store.history.length > MAX_HISTORY) store.history.length = MAX_HISTORY;
+  queuePersist({ type: 'history.insert', entry: clone(entry) });
   scheduleSave();
   return entry;
 }
 
 export function clearHistory(): void {
   store.history = [];
+  queuePersist({ type: 'history.clear' });
   scheduleSave();
 }
 
@@ -343,3 +408,16 @@ export async function flushStore(): Promise<void> {
     }
   }
 }
+
+registerStoreBridge({
+  snapshot: () => ({
+    automations: clone(store.automations),
+    schedules: clone(store.schedules),
+    overrides: clone(store.overrides),
+    history: clone(store.history),
+  }),
+  reload: async () => {
+    await loadAutomationStore();
+    await flushStore();
+  },
+});

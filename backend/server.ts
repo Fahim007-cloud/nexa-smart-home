@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
@@ -13,6 +14,16 @@ import {
   loadActivityStore,
   type ActivityRecord,
 } from './activityStore.js';
+import {
+  findTimer,
+  listTimers,
+  loadTimerStore,
+  removeTimer,
+  upsertTimer,
+  type LightTimer,
+} from './timerStore.js';
+import { getDatabaseDiagnostics, initDatabase } from './database.js';
+import { getRetentionConfig, startRetentionScheduler } from './retention.js';
 import {
   buildHaInventory,
   emptyRegistrySnapshot,
@@ -37,6 +48,7 @@ import {
 } from './activityMonitor.js';
 import {
   AiError,
+  AI_NOT_CONFIGURED_MESSAGE,
   chatCompletion,
   getAiSettings,
   getPublicAiSettings,
@@ -77,6 +89,7 @@ import {
   timerBodySchema,
 } from './validation.js';
 import { getOrCreateRequestId, recordAuditEvent, serializeAlert, serializeAuditEvent, type AuditRequestLike } from './auditLog.js';
+import type { AuditActorType } from './auditTypes.js';
 import { queryAlerts, queryAuditEvents, summarizeAlerts } from './auditStore.js';
 import { computeInsights, computeSuggestions } from './insights.js';
 import {
@@ -86,6 +99,7 @@ import {
   getClientIp,
   getLoginBlock,
   isAuthConfigured,
+  MAX_ACCESS_TOKEN_SECONDS,
   issueAccessToken,
   recordLoginFailure,
   requireAuth,
@@ -95,8 +109,8 @@ import {
   type AuthRequest,
 } from './auth.js';
 import {
+  checkAccessSessionState,
   clearRefreshCookie,
-  isRefreshFamilyActive,
   issueRefreshSession,
   readRefreshTokenFromRequest,
   revokeRefreshFamilyById,
@@ -156,6 +170,24 @@ import {
 } from './automationStore.js';
 
 dotenv.config();
+
+// Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
+// list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
+// Required in production; missing configuration refuses startup. In non-production
+// an empty list falls back to local Vite development origins.
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/+$/, '').toLowerCase())
+  .filter(Boolean);
+if (IS_PRODUCTION && CORS_ORIGINS.length === 0) {
+  console.error('CORS_ORIGINS must be explicitly configured in production. Refusing to start.');
+  process.exit(1);
+}
+const allowedOrigins = new Set(
+  CORS_ORIGINS.length > 0 ? CORS_ORIGINS : IS_PRODUCTION ? [] : DEFAULT_DEV_ORIGINS,
+);
 
 // Connect to Upstash Redis (or local Redis for development). If Redis is
 // unreachable the server still starts and health checks stay green, while
@@ -243,21 +275,6 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   }) as Response['json'];
   next();
 });
-
-// Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
-// list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
-// When it is not set, local Vite development origins and the Firebase preview
-// origin below are allowed.
-const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-const FIREBASE_PREVIEW_ORIGINS = [
-  'https://nexasmarthomeio--nexa-security-check-vbqyrlvw.web.app',
-];
-const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
-  .split(',')
-  .map((origin) => origin.trim().replace(/\/+$/, '').toLowerCase())
-  .filter(Boolean);
-const configuredOrigins = CORS_ORIGINS.length > 0 ? CORS_ORIGINS : DEFAULT_DEV_ORIGINS;
-const allowedOrigins = new Set([...configuredOrigins, ...FIREBASE_PREVIEW_ORIGINS]);
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return false;
@@ -1098,6 +1115,9 @@ app.get('/api/security/audit/events', requireAdmin, auditApiRateLimiter, async (
     const result = await queryAuditEvents({
       eventType: parsed.data.eventType,
       severity: parsed.data.severity,
+      category: parsed.data.category,
+      actorType: parsed.data.actorType,
+      result: parsed.data.result,
       fromMs,
       toMs,
       page: parsed.data.page,
@@ -1223,6 +1243,13 @@ async function callHaService(
   entityId: string,
   data: Record<string, unknown> = {},
 ): Promise<void> {
+  const normalizedDomain = typeof domain === 'string' ? domain.trim().toLowerCase() : '';
+  if (normalizedDomain === 'light') {
+    assertLightEntityPermitted(entityId, 'ha_service');
+  } else if (normalizedDomain === 'scene') {
+    assertSceneEntityPermitted(entityId, 'ha_service');
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
@@ -1233,7 +1260,7 @@ async function callHaService(
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ entity_id: entityId, ...data }),
+      body: JSON.stringify({ ...data, entity_id: entityId }),
       ...(haProxyAgent ? { agent: haProxyAgent } : {}),
       signal: controller.signal,
     });
@@ -1255,24 +1282,122 @@ const requireHaConfig = (req: Request, res: Response, next: NextFunction) => {
   next();
 };
 
-// Light toggle requests are restricted to Home Assistant light entities.
-// Object IDs are lowercase slugs, so other domains (switch, sensor, automation,
-// script, ...) and malformed identifiers are rejected before any HA request.
-const LIGHT_ENTITY_PATTERN = /^light\.[a-z0-9_]+$/;
+// Light and scene control requests are restricted to allowlisted Home
+// Assistant entities. Object IDs are lowercase slugs, so other domains (switch,
+// sensor, automation, script, ...) and malformed identifiers are rejected
+// before any HA request.
+type EntityPolicyFailureReason =
+  | 'invalid_entity'
+  | 'entity_not_allowlisted'
+  | 'invalid_allowlist_config';
 
-// Optional explicit allowlist (comma-separated light.* ids). When unset, every
-// syntactically valid light entity is allowed.
-const ALLOWED_LIGHT_ENTITIES = new Set(
-  (process.env.ALLOWED_LIGHT_ENTITIES || '')
+class LightEntityPolicyError extends Error {
+  readonly reason: EntityPolicyFailureReason;
+
+  constructor(reason: EntityPolicyFailureReason) {
+    super('Light entity is not permitted');
+    this.name = 'LightEntityPolicyError';
+    this.reason = reason;
+  }
+}
+
+class SceneEntityPolicyError extends Error {
+  readonly reason: EntityPolicyFailureReason;
+
+  constructor(reason: EntityPolicyFailureReason) {
+    super('Scene entity is not permitted');
+    this.name = 'SceneEntityPolicyError';
+    this.reason = reason;
+  }
+}
+
+const LIGHT_ENTITY_PATTERN = /^light\.[a-z0-9_]+$/;
+const SCENE_ENTITY_PATTERN = /^scene\.[a-z0-9_]+$/;
+
+function parseEntityAllowlist(
+  variableName: string,
+  rawValue: string | undefined,
+  pattern: RegExp,
+  controlLabel: string,
+): { entities: Set<string>; configError: boolean } {
+  const raw = (rawValue || '').trim();
+  const entries = raw
     .split(',')
     .map((entityId) => entityId.trim().toLowerCase())
-    .filter(Boolean),
-);
+    .filter(Boolean);
+  const invalidEntries = entries.filter((entityId) => !pattern.test(entityId));
+  const entities = new Set(entries.filter((entityId) => pattern.test(entityId)));
+  const configError = invalidEntries.length > 0 || (raw.length > 0 && entities.size === 0);
+  if (configError) {
+    console.error(
+      `${variableName} contains invalid entries; ${controlLabel} is disabled until the configuration is corrected.`,
+    );
+  }
+  return { entities, configError };
+}
 
-function isAllowedLightEntity(entityId: string): boolean {
-  if (!LIGHT_ENTITY_PATTERN.test(entityId)) return false;
-  if (ALLOWED_LIGHT_ENTITIES.size === 0) return true;
-  return ALLOWED_LIGHT_ENTITIES.has(entityId);
+// Explicit allowlists (comma-separated ids). Empty, missing or invalid
+// configurations fail closed; no light or scene is controllable unless listed.
+// ALLOWED_LIGHT_ENTITIES also accepts scene.* ids for deployments that share one
+// allowlist; ALLOWED_SCENE_ENTITIES adds scene.* ids to the shared scene set.
+const SHARED_ENTITY_ALLOWLIST_PATTERN = /^(?:light|scene)\.[a-z0-9_]+$/;
+const sharedAllowlist = parseEntityAllowlist(
+  'ALLOWED_LIGHT_ENTITIES',
+  process.env.ALLOWED_LIGHT_ENTITIES,
+  SHARED_ENTITY_ALLOWLIST_PATTERN,
+  'light control',
+);
+const ALLOWED_LIGHT_ENTITIES = new Set(
+  [...sharedAllowlist.entities].filter((entityId) => LIGHT_ENTITY_PATTERN.test(entityId)),
+);
+const ALLOWED_LIGHT_ENTITIES_CONFIG_ERROR = sharedAllowlist.configError;
+
+const sceneAllowlist = parseEntityAllowlist(
+  'ALLOWED_SCENE_ENTITIES',
+  process.env.ALLOWED_SCENE_ENTITIES,
+  SCENE_ENTITY_PATTERN,
+  'scene control',
+);
+const sharedSceneEntities = sharedAllowlist.configError
+  ? []
+  : [...sharedAllowlist.entities].filter((entityId) => SCENE_ENTITY_PATTERN.test(entityId));
+const ALLOWED_SCENE_ENTITIES = new Set([...sharedSceneEntities, ...sceneAllowlist.entities]);
+const ALLOWED_SCENE_ENTITIES_CONFIG_ERROR = sceneAllowlist.configError;
+
+function lightEntityPolicyFailure(entityId: unknown): EntityPolicyFailureReason | null {
+  if (typeof entityId !== 'string' || !LIGHT_ENTITY_PATTERN.test(entityId)) return 'invalid_entity';
+  if (ALLOWED_LIGHT_ENTITIES_CONFIG_ERROR) return 'invalid_allowlist_config';
+  if (!ALLOWED_LIGHT_ENTITIES.has(entityId)) return 'entity_not_allowlisted';
+  return null;
+}
+
+function sceneEntityPolicyFailure(entityId: unknown): EntityPolicyFailureReason | null {
+  if (typeof entityId !== 'string' || !SCENE_ENTITY_PATTERN.test(entityId)) return 'invalid_entity';
+  if (ALLOWED_SCENE_ENTITIES_CONFIG_ERROR) return 'invalid_allowlist_config';
+  if (!ALLOWED_SCENE_ENTITIES.has(entityId)) return 'entity_not_allowlisted';
+  return null;
+}
+
+function isAllowedLightEntity(entityId: unknown): boolean {
+  return lightEntityPolicyFailure(entityId) === null;
+}
+
+function isAllowedSceneEntity(entityId: unknown): boolean {
+  return sceneEntityPolicyFailure(entityId) === null;
+}
+
+function assertLightEntityPermitted(entityId: unknown, context: string): asserts entityId is string {
+  const failure = lightEntityPolicyFailure(entityId);
+  if (!failure) return;
+  console.warn(`Blocked light control (${context}): ${failure}`);
+  throw new LightEntityPolicyError(failure);
+}
+
+function assertSceneEntityPermitted(entityId: unknown, context: string): asserts entityId is string {
+  const failure = sceneEntityPolicyFailure(entityId);
+  if (!failure) return;
+  console.warn(`Blocked scene control (${context}): ${failure}`);
+  throw new SceneEntityPolicyError(failure);
 }
 
 // Log the full error server-side and return a generic message to the client so
@@ -1280,6 +1405,44 @@ function isAllowedLightEntity(entityId: string): boolean {
 function sendServerError(res: Response, context: string, error: unknown): void {
   console.error(`${context}:`, error);
   res.status(500).json({ success: false, error: 'Unable to complete the request' });
+}
+
+function logAiError(context: string, error: unknown): void {
+  if (error instanceof AiError) {
+    console.error(`${context}: ${error.code} (HTTP ${error.status}): ${error.diagnostic}`);
+    return;
+  }
+  const rawName =
+    error && typeof error === 'object' && 'name' in error ? error.name : typeof error;
+  const name = typeof rawName === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(rawName) ? rawName : 'unknown';
+  console.error(`${context}: unexpected ${name}`);
+}
+
+function sendAiServerError(res: Response, context: string, error: unknown): void {
+  logAiError(context, error);
+  res.status(500).json({ success: false, error: 'Unable to complete the request' });
+}
+
+// Remove expired manual overrides and audit each expiration exactly once.
+async function pruneOverridesWithAudit() {
+  const before = getOverrides();
+  const remaining = pruneOverrides();
+  const remainingIds = new Set(remaining.map((override) => override.id));
+  for (const override of before) {
+    if (remainingIds.has(override.id)) continue;
+    await recordAuditEvent({
+      eventType: 'override.expired',
+      action: 'override.expire',
+      result: 'SUCCESS',
+      actorType: 'system',
+      resourceId: override.id,
+      metadata: {
+        entityId: override.entityId,
+        automationCount: override.automationIds.length,
+      },
+    });
+  }
+  return remaining;
 }
 
 // Entity domains the UI actually consumes (rooms list, automation pickers).
@@ -1314,67 +1477,166 @@ function projectEntityForUi(entity: any): {
 
 // Activity events are persisted to data/activity.json (see activityStore.ts)
 
-// Timer configuration storage
-interface LightTimer {
-  id: string;
-  lightId: string;
-  lightName: string;
-  room: string;
-  delayMinutes: number;
-  isEnabled: boolean;
-  triggeredAt?: string;
-}
-
-const lightTimers: LightTimer[] = [];
+// Timer configuration storage lives in timerStore.ts (PostgreSQL with JSON fallback).
+const activeLightTimerTimeouts = new Map<string, NodeJS.Timeout>();
 
 // Connected frontend WebSocket clients
 const frontendClients: Set<WebSocket> = new Set();
-// Token id (jti) and token family id for each authenticated WebSocket client
-const wsTokenJtis = new Map<WebSocket, string>();
-const wsTokenFids = new Map<WebSocket, string>();
 
-function closeWebSocketClientsForToken(jti?: string): void {
-  if (!jti) return;
-  for (const [socket, socketJti] of wsTokenJtis) {
-    if (socketJti !== jti) continue;
-    wsTokenJtis.delete(socket);
-    wsTokenFids.delete(socket);
-    frontendClients.delete(socket);
+interface FrontendWsAuth {
+  jti: string;
+  fid?: string;
+  email: string;
+  mfaEpoch: number;
+  sessionExpiresAt: number;
+}
+
+interface FrontendWsSession {
+  jti: string;
+  fid?: string;
+  email: string;
+  mfaEpoch: number;
+  sessionExpiresAt: number;
+  connectionExpiresAt: number;
+  expiryTimer: NodeJS.Timeout | null;
+}
+
+const wsSessions = new Map<WebSocket, FrontendWsSession>();
+
+const WS_CLOSE_SESSION_ENDED = 4401;
+const WS_CLOSE_SERVICE_UNAVAILABLE = 1011;
+const WS_CLOSE_FORCE_TERMINATE_MS = 1_000;
+const WS_REVALIDATION_INTERVAL_DEFAULT_MS = 10_000;
+const WS_REVALIDATION_INTERVAL_MIN_MS = 100;
+const WS_REVALIDATION_INTERVAL_MAX_MS = 60_000;
+const WS_MAX_CONNECTION_LIFETIME_DEFAULT_MS = MAX_ACCESS_TOKEN_SECONDS * 1000;
+const WS_MAX_CONNECTION_LIFETIME_MIN_MS = 1_000;
+const WS_MAX_CONNECTION_LIFETIME_MAX_MS = MAX_ACCESS_TOKEN_SECONDS * 1000;
+
+function readWsDurationEnv(name: string, fallback: number, min: number, max: number): number {
+  const rawText = (process.env[name] || '').trim();
+  const raw = Number(rawText);
+  if (!rawText || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(raw)));
+}
+
+const WS_REVALIDATION_INTERVAL_MS = readWsDurationEnv(
+  'WS_REVALIDATION_INTERVAL_MS',
+  WS_REVALIDATION_INTERVAL_DEFAULT_MS,
+  WS_REVALIDATION_INTERVAL_MIN_MS,
+  WS_REVALIDATION_INTERVAL_MAX_MS,
+);
+const WS_MAX_CONNECTION_LIFETIME_MS = readWsDurationEnv(
+  'WS_MAX_CONNECTION_LIFETIME_MS',
+  WS_MAX_CONNECTION_LIFETIME_DEFAULT_MS,
+  WS_MAX_CONNECTION_LIFETIME_MIN_MS,
+  WS_MAX_CONNECTION_LIFETIME_MAX_MS,
+);
+
+function unregisterFrontendClient(socket: WebSocket): void {
+  const session = wsSessions.get(socket);
+  if (session) {
+    if (session.expiryTimer) clearTimeout(session.expiryTimer);
+    wsSessions.delete(socket);
+  }
+  frontendClients.delete(socket);
+}
+
+function closeFrontendClient(socket: WebSocket, code: number, reason: string): void {
+  unregisterFrontendClient(socket);
+  try {
+    socket.close(code, reason);
+  } catch {
     try {
-      socket.close(4401, 'Session ended');
+      socket.terminate();
     } catch {
       // The socket may already be closed
     }
+    return;
+  }
+  const terminateTimer = setTimeout(() => {
+    if (socket.readyState !== WebSocket.CLOSED) {
+      try {
+        socket.terminate();
+      } catch {
+        // The socket may already be closed
+      }
+    }
+  }, WS_CLOSE_FORCE_TERMINATE_MS);
+  terminateTimer.unref();
+}
+
+function closeWebSocketClientsForToken(jti?: string): void {
+  if (!jti) return;
+  for (const [socket, session] of [...wsSessions]) {
+    if (session.jti !== jti) continue;
+    closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, 'Session ended');
   }
 }
 
 function closeWebSocketClientsForFamily(familyId?: string): void {
   if (!familyId) return;
-  for (const [socket, socketFid] of wsTokenFids) {
-    if (socketFid !== familyId) continue;
-    wsTokenFids.delete(socket);
-    wsTokenJtis.delete(socket);
-    frontendClients.delete(socket);
-    try {
-      socket.close(4401, 'Session ended');
-    } catch {
-      // The socket may already be closed
-    }
+  for (const [socket, session] of [...wsSessions]) {
+    if (session.fid !== familyId) continue;
+    closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, 'Session ended');
   }
 }
 
 function closeAllFrontendWebSocketClients(): void {
   for (const socket of [...frontendClients]) {
-    frontendClients.delete(socket);
-    wsTokenJtis.delete(socket);
-    wsTokenFids.delete(socket);
-    try {
-      socket.close(4401, 'Session ended');
-    } catch {
-      // The socket may already be closed
-    }
+    closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, 'Session ended');
   }
 }
+
+function wsSessionExpiryReason(session: FrontendWsSession): string {
+  return session.sessionExpiresAt <= session.connectionExpiresAt ? 'Session expired' : 'Connection lifetime exceeded';
+}
+
+let wsRevalidationInFlight = false;
+
+async function revalidateFrontendWebSocketSessions(): Promise<void> {
+  if (wsRevalidationInFlight || wsSessions.size === 0) return;
+  wsRevalidationInFlight = true;
+  let failureMessage: string | null = null;
+  try {
+    await Promise.all(
+      [...wsSessions.entries()].map(async ([socket, session]) => {
+        if (wsSessions.get(socket) !== session) return;
+        if (Date.now() >= session.connectionExpiresAt) {
+          closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, wsSessionExpiryReason(session));
+          return;
+        }
+        try {
+          const state = await checkAccessSessionState(session.jti, session.fid, session.email, session.mfaEpoch);
+          if (wsSessions.get(socket) !== session) return;
+          if (state !== 'ok') {
+            closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, 'Session ended');
+            return;
+          }
+          if (Date.now() >= session.connectionExpiresAt) {
+            closeFrontendClient(socket, WS_CLOSE_SESSION_ENDED, wsSessionExpiryReason(session));
+          }
+        } catch (error) {
+          if (wsSessions.get(socket) !== session) return;
+          if (!failureMessage) {
+            failureMessage = error instanceof Error ? error.message : 'security store unavailable';
+          }
+          closeFrontendClient(socket, WS_CLOSE_SERVICE_UNAVAILABLE, 'Service unavailable');
+        }
+      }),
+    );
+    if (failureMessage) {
+      console.warn('WebSocket session revalidation failed closed:', failureMessage);
+    }
+  } finally {
+    wsRevalidationInFlight = false;
+  }
+}
+
+const wsRevalidationTimer = setInterval(() => {
+  void revalidateFrontendWebSocketSessions();
+}, WS_REVALIDATION_INTERVAL_MS);
+wsRevalidationTimer.unref();
 
 // Home Assistant connection state
 type HaWsStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -2189,13 +2451,13 @@ async function evaluateAutomationTriggers(
       continue;
     }
     const label = `${(triggerTypes[0] ?? 'state change').replace(/_/g, ' ')} on ${entityName}`;
-    await runAutomation(rule, { triggerLabel: `Trigger: ${label}` });
+    await runAutomation(rule, { triggerLabel: `Trigger: ${label}`, actorType: 'automation' });
   }
 }
 
 async function runAutomation(
   rule: Automation,
-  options: { manual?: boolean; triggerLabel?: string; req?: Request } = {},
+  options: { manual?: boolean; triggerLabel?: string; req?: Request; actorType?: AuditActorType } = {},
 ): Promise<'success' | 'failed' | 'skipped'> {
   const manual = Boolean(options.manual);
   if (!manual && !rule.enabled) return 'skipped';
@@ -2236,7 +2498,7 @@ async function runAutomation(
     }
   }
 
-  const overrides = pruneOverrides();
+  const overrides = await pruneOverridesWithAudit();
   const conflict = overrides.find(
     (override) =>
       (override.automationIds.length === 0 || override.automationIds.includes(rule.id)) &&
@@ -2308,6 +2570,8 @@ async function runAutomation(
     action: 'automation.execute',
     result: finalResult === 'success' ? 'SUCCESS' : 'FAILURE',
     req: options.req,
+    actorType: options.actorType ?? (manual ? 'admin' : 'automation'),
+    reasonCode: finalResult === 'failed' ? 'action_failed' : undefined,
     resourceId: rule.id,
     metadata: {
       name: rule.name,
@@ -2385,6 +2649,18 @@ async function evaluateConditions(conditions: AutomationCondition[]): Promise<st
 
 async function executeAction(action: AutomationAction): Promise<{ ok: boolean; message: string }> {
   const label = action.entityName || action.entityId;
+  const isScene = action.type === 'activate_scene';
+  const policyFailure = isScene
+    ? sceneEntityPolicyFailure(action.entityId)
+    : lightEntityPolicyFailure(action.entityId);
+  if (policyFailure) {
+    console.warn(`Blocked ${isScene ? 'scene' : 'light'} control (automation): ${policyFailure}`);
+    return {
+      ok: false,
+      message: isScene ? 'Action target is not an allowed scene' : 'Action target is not an allowed light',
+    };
+  }
+
   const state = await getEntityState(action.entityId, true);
 
   if (!state) return { ok: false, message: `Action target ${label} was not found in Home Assistant` };
@@ -2392,7 +2668,6 @@ async function executeAction(action: AutomationAction): Promise<{ ok: boolean; m
     return { ok: false, message: `Action target ${label} is unavailable - action not executed` };
   }
 
-  const isScene = action.type === 'activate_scene';
   if (isScene && !action.entityId.startsWith('scene.')) {
     return { ok: false, message: `${label} is not a Home Assistant scene` };
   }
@@ -2489,9 +2764,38 @@ async function runSchedule(schedule: Schedule): Promise<void> {
     `Scheduled time ${schedule.time} reached`,
   );
 
+  const policyFailure = lightEntityPolicyFailure(schedule.lightId);
+  if (policyFailure) {
+    console.warn(`Blocked light control (schedule): ${policyFailure}`);
+    logAutomationEvent(
+      historyId,
+      `Schedule: ${schedule.name}`,
+      'action_failed',
+      'failed',
+      'Could not run schedule',
+    );
+    await recordAuditEvent({
+      eventType: 'schedule.execution.rejected',
+      action: 'schedule.execute',
+      result: 'REJECTED',
+      actorType: 'scheduler',
+      resourceId: schedule.lightId,
+      metadata: { scheduleId: schedule.id, reason: policyFailure },
+    });
+    return;
+  }
+
   const state = await getEntityState(schedule.lightId, true);
   if (!state) {
     logAutomationEvent(historyId, `Schedule: ${schedule.name}`, 'action_failed', 'failed', `Target ${schedule.lightName} was not found`);
+    await recordAuditEvent({
+      eventType: 'schedule.execution.failure',
+      action: 'schedule.execute',
+      result: 'FAILURE',
+      actorType: 'scheduler',
+      resourceId: schedule.lightId,
+      metadata: { scheduleId: schedule.id, reason: 'entity_not_found' },
+    });
     return;
   }
   if (state.state === 'unavailable' || state.state === 'unknown') {
@@ -2502,6 +2806,14 @@ async function runSchedule(schedule: Schedule): Promise<void> {
       'failed',
       `${schedule.lightName} is unavailable - schedule not executed`,
     );
+    await recordAuditEvent({
+      eventType: 'schedule.execution.failure',
+      action: 'schedule.execute',
+      result: 'FAILURE',
+      actorType: 'scheduler',
+      resourceId: schedule.lightId,
+      metadata: { scheduleId: schedule.id, reason: 'entity_unavailable' },
+    });
     return;
   }
 
@@ -2516,6 +2828,14 @@ async function runSchedule(schedule: Schedule): Promise<void> {
       'success',
       `${schedule.lightName} turned ${schedule.action.toUpperCase()}`,
     );
+    await recordAuditEvent({
+      eventType: 'schedule.execution.success',
+      action: 'schedule.execute',
+      result: 'SUCCESS',
+      actorType: 'scheduler',
+      resourceId: schedule.lightId,
+      metadata: { scheduleId: schedule.id, lightAction: schedule.action },
+    });
   } catch (error: any) {
     console.error('Could not run schedule:', error);
     logAutomationEvent(
@@ -2525,6 +2845,14 @@ async function runSchedule(schedule: Schedule): Promise<void> {
       'failed',
       'Could not run schedule',
     );
+    await recordAuditEvent({
+      eventType: 'schedule.execution.failure',
+      action: 'schedule.execute',
+      result: 'FAILURE',
+      actorType: 'scheduler',
+      resourceId: schedule.lightId,
+      metadata: { scheduleId: schedule.id, reason: 'home_assistant_request_failed' },
+    });
   }
 }
 
@@ -2544,7 +2872,7 @@ async function schedulerTick(): Promise<void> {
       if (rule.lastTimeKey === key) continue;
       rule.lastTimeKey = key;
       upsertAutomation(rule);
-      await runAutomation(rule, { triggerLabel: `Time trigger ${time}` });
+      await runAutomation(rule, { triggerLabel: `Time trigger ${time}`, actorType: 'scheduler' });
       continue;
     }
 
@@ -2559,7 +2887,7 @@ async function schedulerTick(): Promise<void> {
       if (Math.abs(now.getTime() - eventTime) <= 90_000) {
         rule.lastTimeKey = key;
         upsertAutomation(rule);
-        await runAutomation(rule, { triggerLabel: rule.trigger.type });
+        await runAutomation(rule, { triggerLabel: rule.trigger.type, actorType: 'scheduler' });
       }
       continue;
     }
@@ -2576,7 +2904,7 @@ async function schedulerTick(): Promise<void> {
     await runSchedule(schedule);
   }
 
-  const remainingOverrides = pruneOverrides();
+  const remainingOverrides = await pruneOverridesWithAudit();
   broadcast({ type: 'automation_overrides', overrides: remainingOverrides });
 }
 
@@ -2605,45 +2933,118 @@ function automationPayload(rule: Automation) {
   };
 }
 
-function checkLightTimers(entityId: string, newState: string) {
-  lightTimers.forEach((timer) => {
-    if (!timer.isEnabled) return;
-    if (timer.lightId !== entityId) return;
+function clearLightTimerTimeout(timerId: string): void {
+  const handle = activeLightTimerTimeouts.get(timerId);
+  if (!handle) return;
+  clearTimeout(handle);
+  activeLightTimerTimeouts.delete(timerId);
+}
 
-    // If light turned ON, schedule auto-off after delay
-    if (newState === 'on') {
-      setTimeout(() => {
-        // Turn off the light via HA API
-        callHaService('light', 'turn_off', entityId).catch((err) => {
-          console.error('Error auto-turning off light:', err);
-        });
+async function executeLightTimer(timer: LightTimer): Promise<void> {
+  // Verify the timer still exists, is still enabled and is still the same
+  // timer configuration before making any Home Assistant call.
+  const currentTimer = findTimer(timer.id);
+  if (!currentTimer || currentTimer !== timer || !currentTimer.isEnabled) return;
 
-        timer.triggeredAt = new Date().toISOString();
+  const entityId = timer.lightId;
+  const policyFailure = lightEntityPolicyFailure(entityId);
+  if (policyFailure) {
+    console.warn(`Blocked light control (timer): ${policyFailure}`);
+    await recordAuditEvent({
+      eventType: 'timer.execution.rejected',
+      action: 'timer.execute',
+      result: 'REJECTED',
+      actorType: 'scheduler',
+      resourceId: entityId,
+      metadata: { timerId: timer.id, reason: policyFailure },
+    });
+    return;
+  }
 
-        recordActivityEvent({
-          type: 'light_off',
-          entityId,
-          entityName: timer.lightName,
-          room: timer.room,
-          state: 'off',
-          description: `Auto-off timer: ${timer.lightName} turned OFF`,
-        });
+  try {
+    await callHaService('light', 'turn_off', entityId);
+  } catch (error) {
+    console.error('Error auto-turning off light:', error);
+    await recordAuditEvent({
+      eventType: 'timer.execution.failure',
+      action: 'timer.execute',
+      result: 'FAILURE',
+      actorType: 'scheduler',
+      resourceId: entityId,
+      metadata: { timerId: timer.id, reason: 'home_assistant_request_failed' },
+    });
+    return;
+  }
 
-        const msg = JSON.stringify({
-          type: 'timer_triggered',
-          timerId: timer.id,
-          lightId: entityId,
-          lightName: timer.lightName,
-          timestamp: new Date().toISOString(),
-        });
-        frontendClients.forEach((client) => {
-          if (client.readyState === WebSocket.OPEN) {
-            client.send(msg);
-          }
-        });
-      }, timer.delayMinutes * 60 * 1000);
-    }
+  timer.triggeredAt = new Date().toISOString();
+  upsertTimer(timer);
+
+  recordActivityEvent({
+    type: 'light_off',
+    entityId,
+    entityName: timer.lightName,
+    room: timer.room,
+    state: 'off',
+    description: `Auto-off timer: ${timer.lightName} turned OFF`,
   });
+
+  broadcast({
+    type: 'timer_triggered',
+    timerId: timer.id,
+    lightId: entityId,
+    lightName: timer.lightName,
+    timestamp: new Date().toISOString(),
+  });
+
+  await recordAuditEvent({
+    eventType: 'timer.execution.success',
+    action: 'timer.execute',
+    result: 'SUCCESS',
+    actorType: 'scheduler',
+    resourceId: entityId,
+    metadata: { timerId: timer.id, delayMinutes: timer.delayMinutes },
+  });
+}
+
+function armLightTimer(timer: LightTimer): void {
+  if (!timer.isEnabled) return;
+  // A timer can only have one active timeout at a time. Repeated light-on
+  // events must not create duplicate auto-off actions.
+  if (activeLightTimerTimeouts.has(timer.id)) return;
+  let handle: NodeJS.Timeout | null = null;
+  handle = setTimeout(() => {
+    if (handle && activeLightTimerTimeouts.get(timer.id) === handle) {
+      activeLightTimerTimeouts.delete(timer.id);
+    }
+    void executeLightTimer(timer);
+  }, timer.delayMinutes * 60 * 1000);
+  handle.unref();
+  activeLightTimerTimeouts.set(timer.id, handle);
+}
+
+function checkLightTimers(entityId: string, newState: string) {
+  const matchingTimers = listTimers().filter((timer) => timer.isEnabled && timer.lightId === entityId);
+  if (matchingTimers.length === 0) return;
+  if (newState !== 'on') return;
+
+  const policyFailure = lightEntityPolicyFailure(entityId);
+  if (policyFailure) {
+    console.warn(`Blocked light control (timer): ${policyFailure}`);
+    void recordAuditEvent({
+      eventType: 'timer.execution.rejected',
+      action: 'timer.execute',
+      result: 'REJECTED',
+      actorType: 'scheduler',
+      resourceId: entityId,
+      metadata: { reason: policyFailure, timerCount: matchingTimers.length },
+    });
+    return;
+  }
+
+  for (const timer of matchingTimers) {
+    // Light turned ON: schedule auto-off after delay.
+    armLightTimer(timer);
+  }
 }
 
 // Health check endpoint (public, minimal information for uptime checks).
@@ -2653,6 +3054,35 @@ app.get('/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
+  });
+});
+
+// Readiness and storage diagnostics. /health is liveness only and stays 200.
+// /ready stays usable in JSON fallback mode and reports database state
+// separately, without connection strings, passwords or SQL details.
+app.get('/ready', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const db = getDatabaseDiagnostics();
+  res.json({
+    status: db.configured && !db.connected ? 'degraded' : 'ready',
+    timestamp: new Date().toISOString(),
+    storage: {
+      configured: db.configured,
+      connected: db.connected,
+      mode: db.mode,
+      activeBackend: db.activeBackend,
+      fallbackActive: db.fallbackActive,
+      outboxPending: db.outboxPending,
+    },
+  });
+});
+
+app.get('/api/database/status', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    success: true,
+    database: getDatabaseDiagnostics(),
+    retention: getRetentionConfig(),
   });
 });
 
@@ -2667,6 +3097,7 @@ app.get('/api/status', async (_req: Request, res: Response) => {
       uptimeSeconds: Math.round(process.uptime()),
     },
     ha: haStatusPayload(),
+    database: getDatabaseDiagnostics(),
   });
 });
 
@@ -2957,14 +3388,15 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
       return res.status(400).json({ success: false, error: bodyParsed.error });
     }
     const entity_id = paramsParsed.data.entity_id;
-    if (!isAllowedLightEntity(entity_id)) {
+    const policyFailure = lightEntityPolicyFailure(entity_id);
+    if (policyFailure) {
       await recordAuditEvent({
         eventType: 'device.light.unauthorized',
         action: 'light.toggle',
         result: 'FAILURE',
         req,
         resourceId: entity_id,
-        metadata: { reason: 'entity_not_allowlisted' },
+        metadata: { reason: policyFailure },
       });
       res.locals.auditInvalidRecorded = true;
       return res.status(400).json({ success: false, error: 'Invalid light entity id' });
@@ -2995,7 +3427,8 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
       (rule) => rule.enabled && rule.actions.some((action) => action.entityId === entity_id),
     );
     if (affectedAutomations.length > 0) {
-      addOverride({
+      const existingOverride = getOverrides().find((override) => override.entityId === entity_id);
+      const override = addOverride({
         entityId: entity_id,
         entityName: stateData.attributes?.friendly_name || entity_id,
         automationIds: affectedAutomations.map((rule) => rule.id),
@@ -3009,6 +3442,20 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
         'success',
         `Manual control of ${stateData.attributes?.friendly_name || entity_id}. ${affectedAutomations.length} automation(s) paused for ${OVERRIDE_MINUTES} minutes.`,
       );
+      await recordAuditEvent({
+        eventType: existingOverride ? 'override.updated' : 'override.created',
+        action: existingOverride ? 'override.update' : 'override.create',
+        result: 'SUCCESS',
+        req,
+        actorType: 'admin',
+        resourceId: override.id,
+        metadata: {
+          entityId: entity_id,
+          automationCount: override.automationIds.length,
+          source: 'manual_toggle',
+          minutes: OVERRIDE_MINUTES,
+        },
+      });
     }
 
     await recordAuditEvent({
@@ -3145,10 +3592,17 @@ app.get('/api/activity', (req: Request, res: Response) => {
 });
 
 // Clear activity history
-app.delete('/api/activity', sensitiveRateLimiter, async (_req: Request, res: Response) => {
+app.delete('/api/activity', sensitiveRateLimiter, async (req: Request, res: Response) => {
   try {
     await clearActivities();
     broadcast({ type: 'activity_cleared' });
+    await recordAuditEvent({
+      eventType: 'activity.cleared',
+      action: 'activity.clear',
+      result: 'SUCCESS',
+      req,
+      metadata: { scope: 'activity_history' },
+    });
     res.json({ success: true });
   } catch (error: any) {
     sendServerError(res, 'Error clearing activity', error);
@@ -3157,17 +3611,31 @@ app.delete('/api/activity', sensitiveRateLimiter, async (_req: Request, res: Res
 
 // Get light timers
 app.get('/api/timers', (req: Request, res: Response) => {
-  res.json({ success: true, timers: lightTimers });
+  res.json({ success: true, timers: listTimers() });
 });
 
 // Add/update light timer
-app.post('/api/timers', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.post('/api/timers', sensitiveRateLimiter, async (req: Request, res: Response) => {
   try {
     const parsed = parseWith(timerBodySchema, req.body ?? {});
     if (!parsed.ok) {
       return res.status(400).json({ error: parsed.error });
     }
     const { id, lightId, lightName, room, delayMinutes, isEnabled } = parsed.data;
+    const policyFailure = lightEntityPolicyFailure(lightId);
+    if (policyFailure) {
+      console.warn(`Blocked light control (timer): ${policyFailure}`);
+      await recordAuditEvent({
+        eventType: 'timer.rejected',
+        action: 'timer.create',
+        result: 'REJECTED',
+        req,
+        resourceId: lightId,
+        metadata: { entityId: lightId, reason: policyFailure },
+      });
+      res.locals.auditInvalidRecorded = true;
+      return res.status(400).json({ error: 'Invalid light entity id' });
+    }
 
     const timer: LightTimer = {
       id: id || `timer_${Date.now()}`,
@@ -3178,13 +3646,34 @@ app.post('/api/timers', sensitiveRateLimiter, (req: Request, res: Response) => {
       isEnabled: isEnabled !== false,
     };
 
-    const existingIndex = lightTimers.findIndex((t) => t.id === timer.id);
-    if (existingIndex >= 0) {
-      lightTimers[existingIndex] = timer;
-    } else {
-      lightTimers.push(timer);
+    const currentTimers = listTimers();
+    const existingIndex = currentTimers.findIndex((t) => t.id === timer.id);
+    const existingTimer = existingIndex >= 0 ? currentTimers[existingIndex] : undefined;
+    const hadActiveTimeout = Boolean(
+      existingTimer &&
+        activeLightTimerTimeouts.has(timer.id) &&
+        existingTimer.lightId === timer.lightId,
+    );
+    // Always clear any armed timeout for this timer ID. A disabled or changed
+    // timer must not keep an old auto-off pending.
+    clearLightTimerTimeout(timer.id);
+    upsertTimer(timer);
+    if (timer.isEnabled && hadActiveTimeout) {
+      armLightTimer(timer);
     }
 
+    await recordAuditEvent({
+      eventType: existingIndex >= 0 ? 'timer.updated' : 'timer.created',
+      action: existingIndex >= 0 ? 'timer.update' : 'timer.create',
+      result: 'SUCCESS',
+      req,
+      resourceId: timer.id,
+      metadata: {
+        entityId: timer.lightId,
+        delayMinutes: timer.delayMinutes,
+        enabled: timer.isEnabled,
+      },
+    });
     res.json({ success: true, timer });
   } catch (error: any) {
     sendServerError(res, 'Error saving timer', error);
@@ -3192,16 +3681,27 @@ app.post('/api/timers', sensitiveRateLimiter, (req: Request, res: Response) => {
 });
 
 // Delete light timer
-app.delete('/api/timers/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.delete('/api/timers/:id', sensitiveRateLimiter, async (req: Request, res: Response) => {
   const parsed = parseWith(idParamsSchema, req.params);
   if (!parsed.ok) {
     return res.status(400).json({ error: 'Invalid id' });
   }
-  const index = lightTimers.findIndex((t) => t.id === parsed.data.id);
-  if (index < 0) {
+  clearLightTimerTimeout(parsed.data.id);
+  const removed = removeTimer(parsed.data.id);
+  if (!removed) {
     return res.status(404).json({ error: 'Timer not found' });
   }
-  lightTimers.splice(index, 1);
+  await recordAuditEvent({
+    eventType: 'timer.cancelled',
+    action: 'timer.cancel',
+    result: 'SUCCESS',
+    req,
+    resourceId: parsed.data.id,
+    metadata: {
+      entityId: removed?.lightId || '',
+      delayMinutes: removed?.delayMinutes ?? 0,
+    },
+  });
   res.json({ success: true });
 });
 
@@ -3384,7 +3884,7 @@ function normalizeAutomationInput(
 
     if (raw.type === 'activate_scene') {
       if (!entityId.startsWith('scene.')) return { error: `${entityId} is not a scene entity` };
-    } else if (!entityId.startsWith('light.')) {
+    } else if (!LIGHT_ENTITY_PATTERN.test(entityId)) {
       return { error: `${entityId} is not a light entity` };
     }
 
@@ -3439,7 +3939,7 @@ function normalizeScheduleInput(body: any): { schedule?: Schedule; error?: strin
   if (name.length > 80) return { error: 'Schedule name is too long (max 80 characters)' };
 
   const lightId = asTrimmedString(body?.lightId);
-  if (!lightId.startsWith('light.')) return { error: 'Schedule needs a light entity' };
+  if (!LIGHT_ENTITY_PATTERN.test(lightId)) return { error: 'Schedule needs a light entity' };
 
   const action = body?.action;
   if (action !== 'on' && action !== 'off') return { error: 'Schedule action must be "on" or "off"' };
@@ -3538,24 +4038,47 @@ app.get('/api/automations/history', (req: Request, res: Response) => {
   res.json({ success: true, entries: entries.slice(0, limit), count: entries.length });
 });
 
-app.delete('/api/automations/history', sensitiveRateLimiter, (_req: Request, res: Response) => {
+app.delete('/api/automations/history', sensitiveRateLimiter, async (req: Request, res: Response) => {
   clearHistory();
   broadcast({ type: 'automation_history_cleared' });
+  await recordAuditEvent({
+    eventType: 'automation.history.cleared',
+    action: 'automation.history.clear',
+    result: 'SUCCESS',
+    req,
+    metadata: { scope: 'automation_history' },
+  });
   res.json({ success: true });
 });
 
 // Manual overrides
-app.get('/api/automations/overrides', (_req: Request, res: Response) => {
-  res.json({ success: true, overrides: pruneOverrides() });
+app.get('/api/automations/overrides', async (_req: Request, res: Response) => {
+  res.json({ success: true, overrides: await pruneOverridesWithAudit() });
 });
 
-app.post('/api/automations/overrides', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.post('/api/automations/overrides', sensitiveRateLimiter, async (req: Request, res: Response) => {
   try {
     const parsed = parseWith(overrideBodySchema, req.body ?? {});
     if (!parsed.ok) {
       return res.status(400).json({ success: false, error: parsed.error });
     }
     const { entityId, entityName, minutes } = parsed.data;
+    if (entityId.startsWith('light.')) {
+      const policyFailure = lightEntityPolicyFailure(entityId);
+      if (policyFailure) {
+        console.warn(`Blocked light control (override): ${policyFailure}`);
+        await recordAuditEvent({
+          eventType: 'override.rejected',
+          action: 'override.create',
+          result: 'REJECTED',
+          req,
+          resourceId: entityId,
+          metadata: { entityId, reason: policyFailure },
+        });
+        res.locals.auditInvalidRecorded = true;
+        return res.status(400).json({ success: false, error: 'Invalid light entity id' });
+      }
+    }
 
     const automationIds = getAutomations()
       .filter((rule) => rule.actions.some((action) => action.entityId === entityId))
@@ -3564,6 +4087,7 @@ app.post('/api/automations/overrides', sensitiveRateLimiter, (req: Request, res:
       return res.status(400).json({ success: false, error: 'No automation targets this device' });
     }
 
+    const existingOverride = getOverrides().find((override) => override.entityId === entityId);
     const override = addOverride({
       entityId,
       entityName: entityName || entityId,
@@ -3571,21 +4095,42 @@ app.post('/api/automations/overrides', sensitiveRateLimiter, (req: Request, res:
       minutes,
     });
     broadcast({ type: 'automation_overrides', overrides: getOverrides() });
+    await recordAuditEvent({
+      eventType: existingOverride ? 'override.updated' : 'override.created',
+      action: existingOverride ? 'override.update' : 'override.create',
+      result: 'SUCCESS',
+      req,
+      resourceId: override.id,
+      metadata: {
+        entityId,
+        automationCount: override.automationIds.length,
+        minutes,
+      },
+    });
     res.json({ success: true, override });
   } catch (error: any) {
     sendServerError(res, 'Error creating override', error);
   }
 });
 
-app.delete('/api/automations/overrides/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.delete('/api/automations/overrides/:id', sensitiveRateLimiter, async (req: Request, res: Response) => {
   const parsed = parseWith(idParamsSchema, req.params);
   if (!parsed.ok) {
     return res.status(400).json({ success: false, error: 'Invalid id' });
   }
+  const existingOverride = getOverrides().find((override) => override.id === parsed.data.id);
   if (!removeOverride(parsed.data.id)) {
     return res.status(404).json({ success: false, error: 'Override not found' });
   }
   broadcast({ type: 'automation_overrides', overrides: getOverrides() });
+  await recordAuditEvent({
+    eventType: 'override.deleted',
+    action: 'override.delete',
+    result: 'SUCCESS',
+    req,
+    resourceId: parsed.data.id,
+    metadata: { entityId: existingOverride?.entityId || '' },
+  });
   res.json({ success: true });
 });
 
@@ -3636,6 +4181,7 @@ app.post('/api/automations/:id/run', sensitiveRateLimiter, async (req: Request, 
     manual: true,
     triggerLabel: 'Manual run from NEXA',
     req,
+    actorType: 'admin',
   });
   res.json({ success: true, result, automation: automationPayload(rule) });
 });
@@ -3674,22 +4220,51 @@ app.get('/api/schedules', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/schedules', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.post('/api/schedules', sensitiveRateLimiter, async (req: Request, res: Response) => {
   try {
     const parsed = parseWith(scheduleBodySchema, req.body ?? {});
     if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
     const { schedule, error } = normalizeScheduleInput(parsed.data);
     if (!schedule) return res.status(400).json({ success: false, error });
+    const policyFailure = lightEntityPolicyFailure(schedule.lightId);
+    if (policyFailure) {
+      console.warn(`Blocked light control (schedule): ${policyFailure}`);
+      await recordAuditEvent({
+        eventType: 'schedule.rejected',
+        action: 'schedule.create',
+        result: 'REJECTED',
+        req,
+        resourceId: schedule.id,
+        metadata: { entityId: schedule.lightId, reason: policyFailure },
+      });
+      res.locals.auditInvalidRecorded = true;
+      return res.status(400).json({ success: false, error: 'Invalid light entity id' });
+    }
 
+    const existingSchedule = findSchedule(schedule.id);
     upsertSchedule(schedule);
     broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
+    await recordAuditEvent({
+      eventType: existingSchedule ? 'schedule.updated' : 'schedule.created',
+      action: existingSchedule ? 'schedule.update' : 'schedule.create',
+      result: 'SUCCESS',
+      req,
+      resourceId: schedule.id,
+      metadata: {
+        entityId: schedule.lightId,
+        lightAction: schedule.action,
+        time: schedule.time,
+        dayCount: schedule.days.length,
+        enabled: schedule.enabled,
+      },
+    });
     res.json({ success: true, schedule: schedulePayload(schedule) });
   } catch (error: any) {
     sendServerError(res, 'Error saving schedule', error);
   }
 });
 
-app.post('/api/schedules/:id/enable', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.post('/api/schedules/:id/enable', sensitiveRateLimiter, async (req: Request, res: Response) => {
   const paramsParsed = parseWith(idParamsSchema, req.params);
   if (!paramsParsed.ok) {
     return res.status(400).json({ success: false, error: 'Invalid id' });
@@ -3704,18 +4279,35 @@ app.post('/api/schedules/:id/enable', sensitiveRateLimiter, (req: Request, res: 
   schedule.enabled = bodyParsed.data.enabled;
   upsertSchedule(schedule);
   broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
+  await recordAuditEvent({
+    eventType: schedule.enabled ? 'schedule.enabled' : 'schedule.disabled',
+    action: schedule.enabled ? 'schedule.enable' : 'schedule.disable',
+    result: 'SUCCESS',
+    req,
+    resourceId: schedule.id,
+    metadata: { entityId: schedule.lightId, enabled: schedule.enabled },
+  });
   res.json({ success: true, schedule: schedulePayload(schedule) });
 });
 
-app.delete('/api/schedules/:id', sensitiveRateLimiter, (req: Request, res: Response) => {
+app.delete('/api/schedules/:id', sensitiveRateLimiter, async (req: Request, res: Response) => {
   const paramsParsed = parseWith(idParamsSchema, req.params);
   if (!paramsParsed.ok) {
     return res.status(400).json({ success: false, error: 'Invalid id' });
   }
+  const existingSchedule = findSchedule(paramsParsed.data.id);
   if (!removeSchedule(paramsParsed.data.id)) {
     return res.status(404).json({ success: false, error: 'Schedule not found' });
   }
   broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
+  await recordAuditEvent({
+    eventType: 'schedule.deleted',
+    action: 'schedule.delete',
+    result: 'SUCCESS',
+    req,
+    resourceId: paramsParsed.data.id,
+    metadata: { entityId: existingSchedule?.lightId || '' },
+  });
   res.json({ success: true });
 });
 
@@ -3765,7 +4357,7 @@ const PROPOSAL_TTL_MS = 5 * 60_000;
 const ALLOWED_ACTIONS = ['on', 'off', 'toggle', 'set_brightness'];
 
 function makeProposalToken(): string {
-  return `prop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `prop_${randomBytes(32).toString('base64url')}`;
 }
 
 async function buildHomeSnapshot() {
@@ -3775,7 +4367,7 @@ async function buildHomeSnapshot() {
   const unavailable = (state: any) => state.state === 'unavailable' || state.state === 'unknown';
 
   const lights = states
-    .filter((state: any) => domainOf(state) === 'light')
+    .filter((state: any) => domainOf(state) === 'light' && isAllowedLightEntity(state.entity_id))
     .map((state: any) => ({
       entity_id: state.entity_id,
       name: friendly(state),
@@ -3803,7 +4395,12 @@ async function buildHomeSnapshot() {
 
   const deviceDomains = ['light', 'switch', 'sensor', 'binary_sensor', 'cover', 'climate', 'fan', 'lock'];
   const unavailableDevices = states
-    .filter((state: any) => deviceDomains.includes(domainOf(state)) && unavailable(state))
+    .filter(
+      (state: any) =>
+        deviceDomains.includes(domainOf(state)) &&
+        unavailable(state) &&
+        (domainOf(state) !== 'light' || isAllowedLightEntity(state.entity_id)),
+    )
     .map((state: any) => ({ entity_id: state.entity_id, name: friendly(state) }));
 
   return {
@@ -3821,23 +4418,77 @@ async function buildHomeSnapshot() {
   };
 }
 
-async function validateLightTargets(entityIds: string[]) {
-  const states = await getAllStates(true);
+async function validateLightTargets(entityIds: string[], req?: Request) {
+  let states: any[];
+  try {
+    states = await getAllStates(true);
+  } catch (error) {
+    await recordAuditEvent({
+      eventType: 'ai.action.failed',
+      action: 'ai.action.validate',
+      result: 'FAILURE',
+      actorType: 'ai',
+      req,
+      reasonCode: 'home_assistant_unavailable',
+      metadata: { reason: 'home_assistant_unavailable', stage: 'validation' },
+    });
+    throw error;
+  }
   const valid: AiProposalAction[] = [];
   const errors: string[] = [];
+  const seenErrors = new Set<string>();
+
+  const addError = (message: string) => {
+    if (seenErrors.has(message)) return;
+    seenErrors.add(message);
+    errors.push(message);
+  };
 
   for (const entityId of entityIds) {
-    if (!/^light\.[a-z0-9_]+$/i.test(entityId)) {
-      errors.push(`${entityId} is not a light entity`);
+    const policyFailure = lightEntityPolicyFailure(entityId);
+    if (policyFailure) {
+      console.warn(`Blocked light control (ai): ${policyFailure}`);
+      await recordAuditEvent({
+        eventType: 'ai.action.rejected',
+        action: 'ai.action.validate',
+        result: 'REJECTED',
+        actorType: 'ai',
+        req,
+        resourceId: entityId,
+        metadata: { reason: policyFailure, stage: 'validation' },
+      });
+      addError(
+        policyFailure === 'invalid_entity'
+          ? 'One or more requested light entities are invalid'
+          : 'One or more requested lights are not allowed',
+      );
       continue;
     }
     const state = states.find((item: any) => item.entity_id === entityId);
     if (!state) {
-      errors.push(`${entityId} was not found in Home Assistant`);
+      await recordAuditEvent({
+        eventType: 'ai.action.failed',
+        action: 'ai.action.validate',
+        result: 'FAILURE',
+        actorType: 'ai',
+        req,
+        resourceId: entityId,
+        metadata: { reason: 'entity_not_found', stage: 'validation' },
+      });
+      addError('One or more requested lights were not found in Home Assistant');
       continue;
     }
     if (state.state === 'unavailable' || state.state === 'unknown') {
-      errors.push(`${state.attributes?.friendly_name || entityId} is unavailable`);
+      await recordAuditEvent({
+        eventType: 'ai.action.failed',
+        action: 'ai.action.validate',
+        result: 'FAILURE',
+        actorType: 'ai',
+        req,
+        resourceId: entityId,
+        metadata: { reason: 'entity_unavailable', stage: 'validation' },
+      });
+      addError('One or more requested lights are unavailable');
       continue;
     }
     valid.push({
@@ -3850,20 +4501,128 @@ async function validateLightTargets(entityIds: string[]) {
   return { valid, errors };
 }
 
-async function executeLightActions(actions: AiProposalAction[]) {
+async function executeLightActions(
+  actions: AiProposalAction[],
+  audit?: { req?: Request; source: 'direct' | 'confirmation' },
+) {
+  const source = audit?.source || 'unknown';
+  for (const action of actions) {
+    try {
+      assertLightEntityPermitted(action.entityId, 'ai');
+    } catch (error) {
+      if (error instanceof LightEntityPolicyError) {
+        await recordAuditEvent({
+          eventType: 'ai.action.rejected',
+          action: 'ai.action.execute',
+          result: 'REJECTED',
+          actorType: 'ai',
+          req: audit?.req,
+          resourceId: action.entityId,
+          metadata: { reason: error.reason, stage: 'execution', source },
+        });
+      }
+      throw error;
+    }
+    if (!ALLOWED_ACTIONS.includes(action.action)) {
+      await recordAuditEvent({
+        eventType: 'ai.action.rejected',
+        action: 'ai.action.execute',
+        result: 'REJECTED',
+        actorType: 'ai',
+        req: audit?.req,
+        resourceId: action.entityId,
+        metadata: { reason: 'invalid_action', stage: 'execution', source },
+      });
+      throw new Error('Invalid light action');
+    }
+    if (
+      action.action === 'set_brightness' &&
+      (typeof action.brightness !== 'number' ||
+        !Number.isFinite(action.brightness) ||
+        action.brightness < 1 ||
+        action.brightness > 100)
+    ) {
+      await recordAuditEvent({
+        eventType: 'ai.action.rejected',
+        action: 'ai.action.execute',
+        result: 'REJECTED',
+        actorType: 'ai',
+        req: audit?.req,
+        resourceId: action.entityId,
+        metadata: { reason: 'invalid_brightness', stage: 'execution', source },
+      });
+      throw new Error('Invalid light brightness');
+    }
+  }
+
+  let states: any[];
+  try {
+    states = await getAllStates(true);
+  } catch (error) {
+    await recordAuditEvent({
+      eventType: 'ai.action.failed',
+      action: 'ai.action.execute',
+      result: 'FAILURE',
+      actorType: 'ai',
+      req: audit?.req,
+      metadata: { reason: 'home_assistant_unavailable', source },
+    });
+    throw error;
+  }
+  const stateByEntity = new Map(states.map((state: any) => [state.entity_id, state]));
+  const preflight = actions.map((action) => {
+    const state = stateByEntity.get(action.entityId);
+    if (!state) {
+      return { entityId: action.entityId, name: action.entityName, ok: false, message: 'Not found in Home Assistant' };
+    }
+    if (state.state === 'unavailable' || state.state === 'unknown') {
+      return { entityId: action.entityId, name: action.entityName, ok: false, message: 'Device is unavailable' };
+    }
+    return null;
+  });
+
+  if (preflight.some((result) => result !== null)) {
+    for (let index = 0; index < actions.length; index += 1) {
+      const action = actions[index];
+      if (!action) continue;
+      const failure = preflight[index];
+      if (failure) {
+        const reason = failure.message === 'Not found in Home Assistant' ? 'entity_not_found' : 'entity_unavailable';
+        await recordAuditEvent({
+          eventType: 'ai.action.failed',
+          action: 'ai.action.execute',
+          result: 'FAILURE',
+          actorType: 'ai',
+          req: audit?.req,
+          resourceId: action.entityId,
+          metadata: { reason, source },
+        });
+      } else {
+        await recordAuditEvent({
+          eventType: 'ai.action.rejected',
+          action: 'ai.action.execute',
+          result: 'REJECTED',
+          actorType: 'ai',
+          req: audit?.req,
+          resourceId: action.entityId,
+          metadata: { reason: 'blocked_by_preflight', source },
+        });
+      }
+    }
+    return actions.map(
+      (action, index) =>
+        preflight[index] ?? {
+          entityId: action.entityId,
+          name: action.entityName,
+          ok: false,
+          message: 'Action not executed because another target failed validation',
+        },
+    );
+  }
+
   const results: { entityId: string; name: string; ok: boolean; message: string }[] = [];
 
   for (const action of actions) {
-    const state = await getEntityState(action.entityId, true);
-    if (!state) {
-      results.push({ entityId: action.entityId, name: action.entityName, ok: false, message: 'Not found in Home Assistant' });
-      continue;
-    }
-    if (state.state === 'unavailable' || state.state === 'unknown') {
-      results.push({ entityId: action.entityId, name: action.entityName, ok: false, message: 'Device is unavailable' });
-      continue;
-    }
-
     const data: Record<string, unknown> = {};
     if (action.action === 'set_brightness') data.brightness_pct = action.brightness ?? 100;
     const service =
@@ -3886,9 +4645,27 @@ async function executeLightActions(actions: AiProposalAction[]) {
               ? 'turned off'
               : 'toggled';
       results.push({ entityId: action.entityId, name: action.entityName, ok: true, message: label });
-    } catch (error: any) {
-      console.error('Light action failed:', error);
+      await recordAuditEvent({
+        eventType: 'ai.action.executed',
+        action: 'ai.action.execute',
+        result: 'SUCCESS',
+        actorType: 'ai',
+        req: audit?.req,
+        resourceId: action.entityId,
+        metadata: { lightAction: action.action, source },
+      });
+    } catch (error: unknown) {
+      logAiError('Light action failed', error);
       results.push({ entityId: action.entityId, name: action.entityName, ok: false, message: 'Action failed' });
+      await recordAuditEvent({
+        eventType: 'ai.action.failed',
+        action: 'ai.action.execute',
+        result: 'FAILURE',
+        actorType: 'ai',
+        req: audit?.req,
+        resourceId: action.entityId,
+        metadata: { reason: 'home_assistant_request_failed', lightAction: action.action, source },
+      });
     }
   }
 
@@ -3956,6 +4733,7 @@ async function runAiTool(
   name: string,
   args: any,
   turnProposals: AiProposalAction[],
+  req: Request,
 ): Promise<string> {
   switch (name) {
     case 'get_home_state':
@@ -3973,16 +4751,35 @@ async function runAiTool(
       const action = String(args?.action || '');
       const brightness = args?.brightness === undefined ? undefined : Number(args.brightness);
 
-      if (ids.length === 0 || ids.length > 20) return 'ERROR: entity_ids must contain 1 to 20 lights';
-      if (!ALLOWED_ACTIONS.includes(action)) return 'ERROR: action is not allowed';
+      const rejectToolInput = async (reason: string, extra: Record<string, string | number> = {}) => {
+        await recordAuditEvent({
+          eventType: 'ai.action.rejected',
+          action: 'ai.action.validate',
+          result: 'REJECTED',
+          actorType: 'ai',
+          req,
+          reasonCode: reason,
+          metadata: { reason, stage: 'tool', ...extra },
+        });
+      };
+
+      if (ids.length === 0 || ids.length > 20) {
+        await rejectToolInput('invalid_target_count', { requestedCount: ids.length });
+        return 'ERROR: entity_ids must contain 1 to 20 lights';
+      }
+      if (!ALLOWED_ACTIONS.includes(action)) {
+        await rejectToolInput('invalid_action');
+        return 'ERROR: action is not allowed';
+      }
       if (
         action === 'set_brightness' &&
         (brightness === undefined || !Number.isFinite(brightness) || brightness < 1 || brightness > 100)
       ) {
+        await rejectToolInput('invalid_brightness');
         return 'ERROR: brightness must be between 1 and 100';
       }
 
-      const { valid, errors } = await validateLightTargets(ids);
+      const { valid, errors } = await validateLightTargets(ids, req);
       if (errors.length > 0) return `ERROR: ${errors.join('; ')}`;
 
       valid.forEach((target) => {
@@ -3991,7 +4788,7 @@ async function runAiTool(
       });
 
       if (valid.length === 1) {
-        const results = await executeLightActions(valid);
+        const results = await executeLightActions(valid, { req, source: 'direct' });
         if (results[0]?.ok) return `EXECUTED: ${results[0].name} ${results[0].message}.`;
         return `ERROR: ${results[0]?.message || 'action failed'}`;
       }
@@ -4000,6 +4797,15 @@ async function runAiTool(
       return `PROPOSAL_CREATED: ${valid.length} lights will be changed. Tell the user to confirm the action in the chat. Do not claim it is done yet.`;
     }
     default:
+      await recordAuditEvent({
+        eventType: 'ai.action.rejected',
+        action: 'ai.action.validate',
+        result: 'REJECTED',
+        actorType: 'ai',
+        req,
+        reasonCode: 'unknown_tool',
+        metadata: { reason: 'unknown_tool', stage: 'tool' },
+      });
       return `ERROR: tool ${name} is not allowed`;
   }
 }
@@ -4022,8 +4828,7 @@ app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) 
     return res.status(503).json({
       success: false,
       configured: false,
-      error:
-        'AI provider is not configured. Set AI_API_KEY (or BYTEPLUS_API_KEY) and AI_MODEL (or BYTEPLUS_MODEL) in backend/.env.',
+      error: AI_NOT_CONFIGURED_MESSAGE,
     });
   }
 
@@ -4063,7 +4868,7 @@ app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) 
         maxTokens: 600,
       });
       const choice = completion?.choices?.[0]?.message;
-      if (!choice) throw new AiError('AI provider returned an empty response', 502);
+      if (!choice) throw new AiError('invalid_response', 502, 'AI provider returned an empty response');
 
       if (Array.isArray(choice.tool_calls) && choice.tool_calls.length > 0) {
         conversation.push({ role: 'assistant', content: choice.content ?? null, tool_calls: choice.tool_calls });
@@ -4071,9 +4876,9 @@ app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) 
           let result: string;
           try {
             const args = call.function?.arguments ? JSON.parse(call.function.arguments) : {};
-            result = await runAiTool(call.function?.name || '', args, proposals);
-          } catch (error: any) {
-            console.error('AI tool failed:', error);
+            result = await runAiTool(call.function?.name || '', args, proposals, req);
+          } catch (error: unknown) {
+            logAiError('AI tool failed', error);
             result = 'ERROR: tool failed';
           }
           conversation.push({ role: 'tool', tool_call_id: call.id, content: result });
@@ -4094,9 +4899,21 @@ app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) 
       pendingProposals.set(token, { actions: proposals, createdAt: now, expiresAt: now + PROPOSAL_TTL_MS });
       if (pendingProposals.size > 200) {
         for (const [key, value] of pendingProposals) {
-          if (value.expiresAt < now) pendingProposals.delete(key);
+          if (value.expiresAt <= now) pendingProposals.delete(key);
         }
       }
+      await recordAuditEvent({
+        eventType: 'ai.proposal.created',
+        action: 'ai.proposal.create',
+        result: 'SUCCESS',
+        actorType: 'ai',
+        req,
+        metadata: {
+          targetCount: proposals.length,
+          targets: proposals.map((proposal) => proposal.entityId).join(','),
+          lightActions: [...new Set(proposals.map((proposal) => proposal.action))].join(','),
+        },
+      });
     }
 
     res.json({
@@ -4107,9 +4924,9 @@ app.post('/api/ai/chat', aiChatRateLimiter, async (req: Request, res: Response) 
       token,
       expiresInSeconds: token ? Math.round(PROPOSAL_TTL_MS / 1000) : 0,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     const status = error instanceof AiError ? error.status : 500;
-    console.error('AI chat error:', error?.message || error);
+    logAiError('AI chat error', error);
     res.status(status).json({
       success: false,
       configured: true,
@@ -4124,14 +4941,91 @@ app.post('/api/ai/actions/execute', aiExecuteRateLimiter, async (req: Request, r
     return res.status(400).json({ success: false, error: parsed.error });
   }
   const token = parsed.data.token;
+  const now = Date.now();
   const pending = pendingProposals.get(token);
-  if (!pending || pending.expiresAt < Date.now()) {
+  if (!pending || pending.expiresAt <= now) {
+    await recordAuditEvent({
+      eventType: 'ai.proposal.rejected',
+      action: 'ai.proposal.confirm',
+      result: 'REJECTED',
+      actorType: 'ai',
+      req,
+      metadata: { reason: pending ? 'proposal_expired' : 'proposal_unknown' },
+    });
+    res.locals.auditInvalidRecorded = true;
     return res.status(400).json({ success: false, error: 'This confirmation expired or is unknown. Ask again.' });
   }
 
   pendingProposals.delete(token);
-  const results = await executeLightActions(pending.actions);
-  res.json({ success: true, results });
+  const confirmedMetadata = {
+    targetCount: pending.actions.length,
+    targets: pending.actions.map((action) => action.entityId).join(','),
+  };
+  try {
+    const results = await executeLightActions(pending.actions, { req, source: 'confirmation' });
+    const allSucceeded = results.length > 0 && results.every((result) => result.ok);
+    const blockedOnly =
+      !allSucceeded &&
+      results.length > 0 &&
+      results.every(
+        (result) => !result.ok && result.message === 'Action not executed because another target failed validation',
+      );
+    const confirmedResult = allSucceeded ? 'SUCCESS' : blockedOnly ? 'REJECTED' : 'FAILURE';
+    const failedCount = results.filter((result) => !result.ok).length;
+    const successfulCount = results.length - failedCount;
+    const partialFailure = failedCount > 0 && successfulCount > 0;
+    await recordAuditEvent({
+      eventType: 'ai.proposal.confirmed',
+      action: 'ai.proposal.confirm',
+      result: confirmedResult,
+      actorType: 'ai',
+      req,
+      reasonCode:
+        confirmedResult === 'SUCCESS'
+          ? undefined
+          : confirmedResult === 'REJECTED'
+            ? 'action_rejected'
+            : 'action_failed',
+      metadata: {
+        ...confirmedMetadata,
+        failedCount,
+        successfulCount,
+      },
+    });
+    res.json({
+      success: allSucceeded,
+      results,
+      failedCount,
+      successfulCount,
+      partialFailure,
+      rolledBack: false,
+      ...(allSucceeded
+        ? {}
+        : {
+            message: partialFailure
+              ? 'Some actions failed. Previously successful actions were not automatically rolled back.'
+              : 'All actions failed. No device changes were made.',
+          }),
+    });
+  } catch (error) {
+    const rejected = error instanceof LightEntityPolicyError;
+    await recordAuditEvent({
+      eventType: 'ai.proposal.confirmed',
+      action: 'ai.proposal.confirm',
+      result: rejected ? 'REJECTED' : 'FAILURE',
+      actorType: 'ai',
+      req,
+      reasonCode: rejected ? 'action_rejected' : 'execution_failed',
+      metadata: {
+        ...confirmedMetadata,
+        failedCount: pending.actions.length,
+      },
+    });
+    if (rejected) {
+      return res.status(400).json({ success: false, error: 'One or more requested lights are not allowed' });
+    }
+    sendAiServerError(res, 'Error executing AI light actions', error);
+  }
 });
 
 function extractJson(text: string): any {
@@ -4149,7 +5043,7 @@ app.post('/api/ai/automation', aiAutomationRateLimiter, async (req: Request, res
   }
   const description = parsed.data.description;
   if (!getAiSettings().configured) {
-    return res.status(503).json({ success: false, configured: false, error: 'AI provider is not configured.' });
+    return res.status(503).json({ success: false, configured: false, error: AI_NOT_CONFIGURED_MESSAGE });
   }
 
   try {
@@ -4160,11 +5054,19 @@ app.post('/api/ai/automation', aiAutomationRateLimiter, async (req: Request, res
       return res.status(503).json({ success: false, error: 'Home Assistant is not reachable.' });
     }
 
+    const states = await getAllStates();
     const deviceList = {
       lights: snapshot.lights.map((light: any) => ({ id: light.entity_id, name: light.name, room: light.room })),
       motion: snapshot.motion.map((sensor: any) => ({ id: sensor.entity_id, name: sensor.name })),
-      scenes: (await getAllStates()).filter((state: any) => state.entity_id.startsWith('scene.')).map((state: any) => ({ id: state.entity_id, name: state.attributes?.friendly_name || state.entity_id })),
-      sunAvailable: (await getAllStates()).some((state: any) => state.entity_id === 'sun.sun'),
+      scenes: states
+        .filter(
+          (state: any) =>
+            typeof state.entity_id === 'string' &&
+            state.entity_id.startsWith('scene.') &&
+            isAllowedSceneEntity(state.entity_id),
+        )
+        .map((state: any) => ({ id: state.entity_id, name: state.attributes?.friendly_name || state.entity_id })),
+      sunAvailable: states.some((state: any) => state.entity_id === 'sun.sun'),
     };
 
     const completion = await chatCompletion(
@@ -4195,12 +5097,45 @@ app.post('/api/ai/automation', aiAutomationRateLimiter, async (req: Request, res
     }
 
     if (parsed?.error) {
-      return res.status(422).json({ success: false, error: String(parsed.error) });
+      return res.status(422).json({
+        success: false,
+        error: 'The AI could not create an automation from that description. Try a clearer description.',
+      });
     }
 
-    const { automation, error } = normalizeAutomationInput({ ...parsed, enabled: false, id: undefined });
+    const { automation } = normalizeAutomationInput({ ...parsed, enabled: false, id: undefined });
     if (!automation) {
-      return res.status(422).json({ success: false, error: `The AI suggestion is invalid: ${error}` });
+      return res.status(422).json({
+        success: false,
+        error: 'The AI suggestion was invalid. Try a clearer description.',
+      });
+    }
+    const disallowedAction = automation.actions
+      .map((action) => ({
+        action,
+        reason:
+          action.type === 'activate_scene'
+            ? sceneEntityPolicyFailure(action.entityId)
+            : lightEntityPolicyFailure(action.entityId),
+      }))
+      .find((entry) => entry.reason !== null);
+    if (disallowedAction) {
+      const { action, reason } = disallowedAction;
+      const isScene = action.type === 'activate_scene';
+      console.warn(`Blocked ${isScene ? 'scene' : 'light'} control (ai_automation): ${reason}`);
+      await recordAuditEvent({
+        eventType: 'automation.rejected',
+        action: 'automation.ai_preview',
+        result: 'REJECTED',
+        actorType: 'ai',
+        req,
+        resourceId: action.entityId,
+        metadata: { reason: reason || 'entity_not_allowlisted' },
+      });
+      return res.status(422).json({
+        success: false,
+        error: 'The AI suggestion targets an entity that is not allowed',
+      });
     }
     automation.enabled = false;
 
@@ -4224,9 +5159,9 @@ app.post('/api/ai/automation', aiAutomationRateLimiter, async (req: Request, res
       warning: duplicate ? `A similar automation already exists: "${duplicate.name}".` : '',
       saved: false,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     const status = error instanceof AiError ? error.status : 500;
-    console.error('AI automation generation error:', error?.message || error);
+    logAiError('AI automation generation error', error);
     res.status(status).json({
       success: false,
       error: error instanceof AiError ? error.message : 'Generation failed',
@@ -4251,8 +5186,8 @@ app.get('/api/ai/insights', async (_req: Request, res: Response) => {
   try {
     const data = await collectInsights();
     res.json({ success: true, ...data, source: 'measured' });
-  } catch (error: any) {
-    sendServerError(res, 'Error collecting insights', error);
+  } catch (error: unknown) {
+    sendAiServerError(res, 'Error collecting insights', error);
   }
 });
 
@@ -4260,8 +5195,8 @@ app.get('/api/ai/suggestions', async (_req: Request, res: Response) => {
   try {
     const data = await collectInsights();
     res.json({ success: true, suggestions: data.suggestions, source: 'measured' });
-  } catch (error: any) {
-    sendServerError(res, 'Error collecting suggestions', error);
+  } catch (error: unknown) {
+    sendAiServerError(res, 'Error collecting suggestions', error);
   }
 });
 
@@ -4271,7 +5206,7 @@ app.post('/api/ai/insights/observation', aiObservationRateLimiter, async (req: R
     return res.status(400).json({ success: false, error: 'Unexpected request body' });
   }
   if (!getAiSettings().configured) {
-    return res.status(503).json({ success: false, configured: false, error: 'AI provider is not configured.' });
+    return res.status(503).json({ success: false, configured: false, error: AI_NOT_CONFIGURED_MESSAGE });
   }
 
   try {
@@ -4304,9 +5239,9 @@ app.post('/api/ai/insights/observation', aiObservationRateLimiter, async (req: R
       .slice(0, 4);
 
     res.json({ success: true, source: 'ai', observations, model: getAiSettings().model });
-  } catch (error: any) {
+  } catch (error: unknown) {
     const status = error instanceof AiError ? error.status : 500;
-    console.error('AI observation error:', error?.message || error);
+    logAiError('AI observation error', error);
     res.status(status).json({
       success: false,
       error: error instanceof AiError ? error.message : 'Observation failed',
@@ -4369,9 +5304,12 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 // Start HTTP server and WebSocket server
+await initDatabase();
 await loadActivityStore();
 await loadAutomationStore();
 await loadEnergyStore();
+await loadTimerStore();
+startRetentionScheduler();
 
 console.log(`Starting NEXA backend listener on ${HOST}:${PORT}`);
 const server = app.listen(PORT, HOST, () => {
@@ -4483,21 +5421,32 @@ const wss = new WebSocketServer({
           done(false, 401, 'Unauthorized');
           return;
         }
-        if (outcome.record.fid && !(await isRefreshFamilyActive(outcome.record.fid))) {
+        const sessionState = await checkAccessSessionState(
+          outcome.record.jti,
+          outcome.record.fid,
+          outcome.record.email,
+          outcome.record.mfaEpoch,
+        );
+        const sessionExpired = Date.now() >= outcome.record.sessionExpiresAt;
+        if (sessionState !== 'ok' || sessionExpired) {
           await recordAuditEvent({
             eventType: 'session.ws_auth.failure',
             action: 'ws.authenticate',
             result: 'FAILURE',
             req: rawReq,
-            metadata: { reason: 'session_revoked', method: 'GET', path: '/ws' },
+            metadata: { reason: sessionExpired ? 'session_expired' : 'session_revoked', method: 'GET', path: '/ws' },
           });
           done(false, 401, 'Unauthorized');
           return;
         }
-        (info.req as unknown as { auth?: { jti: string; fid?: string } }).auth = {
+        const upgradeAuth: FrontendWsAuth = {
           jti: outcome.record.jti,
           ...(outcome.record.fid ? { fid: outcome.record.fid } : {}),
+          email: outcome.record.email,
+          mfaEpoch: outcome.record.mfaEpoch,
+          sessionExpiresAt: outcome.record.sessionExpiresAt,
         };
+        (info.req as unknown as { auth?: FrontendWsAuth }).auth = upgradeAuth;
         done(true);
       } catch (error) {
         if (isSecurityStoreError(error)) {
@@ -4523,11 +5472,44 @@ const wss = new WebSocketServer({
 });
 
 wss.on('connection', (ws, req) => {
-  const auth = (req as unknown as { auth?: { jti?: string; fid?: string } }).auth;
+  ws.on('error', (error) => {
+    console.error('Frontend WebSocket error:', error);
+  });
+
+  const auth = (req as unknown as { auth?: FrontendWsAuth }).auth;
+  if (
+    !auth ||
+    !auth.jti ||
+    !auth.email ||
+    !Number.isFinite(auth.mfaEpoch) ||
+    !Number.isFinite(auth.sessionExpiresAt)
+  ) {
+    ws.close(WS_CLOSE_SESSION_ENDED, 'Session ended');
+    return;
+  }
+  const connectedAt = Date.now();
+  const connectionExpiresAt = Math.min(auth.sessionExpiresAt, connectedAt + WS_MAX_CONNECTION_LIFETIME_MS);
+  if (connectionExpiresAt <= connectedAt) {
+    ws.close(WS_CLOSE_SESSION_ENDED, 'Session expired');
+    return;
+  }
   console.log('Frontend client connected via WebSocket');
+  const session: FrontendWsSession = {
+    jti: auth.jti,
+    ...(auth.fid ? { fid: auth.fid } : {}),
+    email: auth.email,
+    mfaEpoch: auth.mfaEpoch,
+    sessionExpiresAt: auth.sessionExpiresAt,
+    connectionExpiresAt,
+    expiryTimer: null,
+  };
+  session.expiryTimer = setTimeout(() => {
+    if (wsSessions.get(ws) !== session) return;
+    closeFrontendClient(ws, WS_CLOSE_SESSION_ENDED, wsSessionExpiryReason(session));
+  }, Math.max(0, connectionExpiresAt - connectedAt));
+  session.expiryTimer.unref();
+  wsSessions.set(ws, session);
   frontendClients.add(ws);
-  if (auth?.jti) wsTokenJtis.set(ws, auth.jti);
-  if (auth?.fid) wsTokenFids.set(ws, auth.fid);
 
   // Send current activity events on connect
   ws.send(
@@ -4536,17 +5518,17 @@ wss.on('connection', (ws, req) => {
       events: listActivities().slice(0, 50),
     }),
   );
-  ws.send(JSON.stringify({ type: 'automation_overrides', overrides: pruneOverrides() }));
+  void pruneOverridesWithAudit()
+    .then((overrides) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'automation_overrides', overrides }));
+      }
+    })
+    .catch(() => {});
 
   ws.on('close', () => {
     console.log('Frontend client disconnected');
-    frontendClients.delete(ws);
-    wsTokenJtis.delete(ws);
-    wsTokenFids.delete(ws);
-  });
-
-  ws.on('error', (error) => {
-    console.error('Frontend WebSocket error:', error);
+    unregisterFrontendClient(ws);
   });
 });
 

@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { getPostgresStore, markStoresLoaded, queuePersist, registerStoreBridge } from './database.js';
 
 export interface EnergySample {
   timestamp: string;
@@ -20,7 +21,22 @@ const MAX_SAMPLES = 5000;
 let samples: EnergySample[] = [];
 let saveTimer: NodeJS.Timeout | null = null;
 
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export async function loadEnergyStore(): Promise<void> {
+  const pg = getPostgresStore();
+  if (pg) {
+    try {
+      samples = (await pg.loadEnergySamples()).slice(-MAX_SAMPLES);
+      console.log(`Loaded ${samples.length} energy sample(s) from PostgreSQL`);
+      markStoresLoaded();
+      return;
+    } catch {
+      console.warn('Persistence: could not load energy from PostgreSQL; using JSON fallback');
+    }
+  }
   try {
     const raw = await fs.readFile(FILE, 'utf8');
     const parsed: unknown = JSON.parse(raw);
@@ -40,6 +56,7 @@ export async function loadEnergyStore(): Promise<void> {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT') console.error('Could not read the energy store:', error);
   }
+  markStoresLoaded();
 }
 
 export function listEnergySamples(): EnergySample[] {
@@ -50,6 +67,7 @@ export function addEnergySamples(newSamples: EnergySample[]): void {
   if (newSamples.length === 0) return;
   samples.push(...newSamples);
   if (samples.length > MAX_SAMPLES) samples = samples.slice(-MAX_SAMPLES);
+  queuePersist({ type: 'energy.insert', samples: clone(newSamples) });
   scheduleSave();
 }
 
@@ -103,6 +121,14 @@ export function powerWatts(state: StateLike): number | null {
   if (u === 'kw') return value * 1000;
   return value;
 }
+
+registerStoreBridge({
+  snapshot: () => ({ energySamples: clone(samples) }),
+  reload: async () => {
+    await loadEnergyStore();
+    await flushEnergyStore();
+  },
+});
 
 export function energyKwh(state: StateLike): number | null {
   const value = Number(state.state);

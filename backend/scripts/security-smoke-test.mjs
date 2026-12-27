@@ -39,9 +39,10 @@ function check(name, cond, extra = '') {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForHealth(port, timeoutMs = 15000) {
+async function waitForHealth(port, timeoutMs = 15000, child = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (child && child.exitCode !== null) return false;
     try {
       const r = await fetch(`http://127.0.0.1:${port}/health`);
       if (r.ok) return true;
@@ -58,6 +59,7 @@ async function startBackend(port, extraEnv) {
     cwd: backendDir,
     env: {
       ...process.env,
+      NODE_ENV: 'test',
       PORT: String(port),
       DATA_DIR: dataDir,
       CORS_ORIGINS: `${ALLOWED_ORIGIN},${ALLOWED_DEV_ORIGIN}`,
@@ -69,6 +71,8 @@ async function startBackend(port, extraEnv) {
       AI_API_KEY: '',
       AI_MODEL: '',
       SOCKS_PROXY_URL: '',
+      DATABASE_URL: '',
+      STORAGE_BACKEND: 'json',
       // Always point the backend at the disposable test Redis, never at a
       // production REDIS_URL that might be present in the environment.
       REDIS_URL: testRedis ? testRedis.url : '',
@@ -77,19 +81,31 @@ async function startBackend(port, extraEnv) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
+  let closed = false;
   child.stdout.on('data', (d) => (logs += d));
   child.stderr.on('data', (d) => (logs += d));
-  const ok = await waitForHealth(port);
+  const closedPromise = new Promise((resolve) => {
+    child.once('close', () => {
+      closed = true;
+      resolve();
+    });
+  });
+  const ok = await waitForHealth(port, 15000, child);
+  if (!ok && child.exitCode !== null && !closed) {
+    await Promise.race([closedPromise, sleep(2000)]);
+  }
   return { child, ok, getLogs: () => logs, dataDir };
 }
 
 async function stopBackend(b) {
-  if (!b || !b.child || b.child.exitCode !== null) return;
-  b.child.kill();
-  await new Promise((resolve) => {
-    b.child.once('exit', resolve);
-    setTimeout(() => { try { b.child.kill('SIGKILL'); } catch {} resolve(); }, 3000);
-  });
+  if (!b) return;
+  if (b.child && b.child.exitCode === null) {
+    b.child.kill();
+    await new Promise((resolve) => {
+      b.child.once('exit', resolve);
+      setTimeout(() => { try { b.child.kill('SIGKILL'); } catch {} resolve(); }, 3000);
+    });
+  }
   try { fs.rmSync(b.dataDir, { recursive: true, force: true }); } catch {}
 }
 
@@ -147,8 +163,8 @@ async function main() {
     check('allowed dev origin is accepted too', r.status === 200 && r.headers.get('access-control-allow-origin') === ALLOWED_DEV_ORIGIN);
 
     r = await req(3121, '/health', { origin: PREVIEW_ORIGIN });
-    check('Firebase preview origin is accepted alongside configured origins', r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
-    check('Firebase preview response allows credentials', r.headers.get('access-control-allow-credentials') === 'true');
+    check('unconfigured Firebase preview origin is rejected', r.status === 403, `status=${r.status}`);
+    check('unconfigured preview origin gets no Allow-Origin header', r.headers.get('access-control-allow-origin') === null);
 
     // ----- Disallowed origin -----
     r = await req(3121, '/health', { origin: BAD_ORIGIN });
@@ -173,15 +189,23 @@ async function main() {
       origin: ALLOWED_ORIGIN,
       headers: {
         'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': 'content-type,authorization',
+        'Access-Control-Request-Headers': 'content-type,authorization,x-request-id',
       },
     });
     check('preflight from allowed origin succeeds', r.status === 204, `status=${r.status}`);
     check('preflight echoes allowed origin', r.headers.get('access-control-allow-origin') === ALLOWED_ORIGIN);
+    check(
+      'preflight allows credentials without wildcard origin',
+      r.headers.get('access-control-allow-credentials') === 'true' && r.headers.get('access-control-allow-origin') !== '*',
+    );
     const allowMethods = (r.headers.get('access-control-allow-methods') || '').toUpperCase();
     check('preflight allows GET, POST, PUT, DELETE', ['GET', 'POST', 'PUT', 'DELETE'].every((m) => allowMethods.includes(m)), allowMethods);
     const allowHeaders = (r.headers.get('access-control-allow-headers') || '').toLowerCase();
-    check('preflight allows Content-Type and Authorization', allowHeaders.includes('content-type') && allowHeaders.includes('authorization'), allowHeaders);
+    check(
+      'preflight allows Content-Type, Authorization and X-Request-Id',
+      ['content-type', 'authorization', 'x-request-id'].every((h) => allowHeaders.includes(h)),
+      allowHeaders,
+    );
 
     r = await req(3121, '/api/auth/login', {
       method: 'OPTIONS',
@@ -198,35 +222,23 @@ async function main() {
         'Access-Control-Request-Headers': 'content-type,authorization',
       },
     });
-    check('preflight from Firebase preview origin succeeds', previewPreflight.status === 204, `status=${previewPreflight.status}`);
-    check('preflight echoes exact Firebase preview origin', previewPreflight.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN);
-    check(
-      'preflight allows credentials without wildcard origin',
-      previewPreflight.headers.get('access-control-allow-credentials') === 'true' && previewPreflight.headers.get('access-control-allow-origin') !== '*',
-    );
-    const previewAllowMethods = (previewPreflight.headers.get('access-control-allow-methods') || '').toUpperCase();
-    check('preview preflight allows GET, POST, PUT and DELETE', ['GET', 'POST', 'PUT', 'DELETE'].every((m) => previewAllowMethods.includes(m)), previewAllowMethods);
-    const previewAllowHeaders = (previewPreflight.headers.get('access-control-allow-headers') || '').toLowerCase();
-    check(
-      'preview preflight allows Content-Type, Authorization and X-Request-Id',
-      ['content-type', 'authorization', 'x-request-id'].every((h) => previewAllowHeaders.includes(h)),
-      previewAllowHeaders,
-    );
+    check('preflight from unconfigured Firebase preview origin is rejected', previewPreflight.status === 403, `status=${previewPreflight.status}`);
+    check('rejected preview preflight gets no Allow-Origin header', previewPreflight.headers.get('access-control-allow-origin') === null);
 
-    const previewProtectedPreflight = await req(3121, '/api/status', {
+    const protectedPreflight = await req(3121, '/api/status', {
       method: 'OPTIONS',
-      origin: PREVIEW_ORIGIN,
+      origin: ALLOWED_ORIGIN,
       headers: {
         'Access-Control-Request-Method': 'GET',
         'Access-Control-Request-Headers': 'authorization,x-request-id',
       },
     });
-    check('preflight to a protected route is handled before authentication', previewProtectedPreflight.status === 204, `status=${previewProtectedPreflight.status}`);
+    check('preflight to a protected route is handled before authentication', protectedPreflight.status === 204, `status=${protectedPreflight.status}`);
     check(
-      'protected-route preflight echoes preview origin with credentials and no wildcard',
-      previewProtectedPreflight.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN &&
-        previewProtectedPreflight.headers.get('access-control-allow-credentials') === 'true' &&
-        previewProtectedPreflight.headers.get('access-control-allow-origin') !== '*',
+      'protected-route preflight echoes allowed origin with credentials and no wildcard',
+      protectedPreflight.headers.get('access-control-allow-origin') === ALLOWED_ORIGIN &&
+        protectedPreflight.headers.get('access-control-allow-credentials') === 'true' &&
+        protectedPreflight.headers.get('access-control-allow-origin') !== '*',
     );
 
     // ----- Security headers -----
@@ -371,23 +383,73 @@ async function main() {
     wsResult = await tryWebSocket(3121, ticketQuery(liveTicket), ALLOWED_ORIGIN);
     check('consumed ticket is rejected after logout (401)', wsResult.status === 401, JSON.stringify(wsResult));
 
-    // ----- CORS_ORIGINS empty -> development defaults only -----
+    // ----- CORS_ORIGINS empty -> development defaults only (non-production) -----
     await stopBackend(backend);
     backend = null;
-    console.log('\nMode B: CORS_ORIGINS empty (development defaults)');
+    console.log('\nMode B: CORS_ORIGINS empty (non-production development defaults)');
     backend = await startBackend(3122, { CORS_ORIGINS: '' });
-    check('backend starts with empty CORS_ORIGINS', backend.ok);
+    check('backend starts with empty CORS_ORIGINS outside production', backend.ok);
     r = await req(3122, '/health', { origin: ALLOWED_DEV_ORIGIN });
     check('dev origin http://localhost:5173 is allowed by default', r.status === 200 && r.headers.get('access-control-allow-origin') === ALLOWED_DEV_ORIGIN);
     r = await req(3122, '/health', { origin: 'http://127.0.0.1:5173' });
     check('dev origin http://127.0.0.1:5173 is allowed by default', r.status === 200 && r.headers.get('access-control-allow-origin') === 'http://127.0.0.1:5173');
     r = await req(3122, '/health', { origin: PREVIEW_ORIGIN });
     check(
-      'Firebase preview origin is accepted with CORS_ORIGINS empty',
-      r.status === 200 && r.headers.get('access-control-allow-origin') === PREVIEW_ORIGIN && r.headers.get('access-control-allow-credentials') === 'true',
+      'Firebase preview origin is rejected when CORS_ORIGINS is empty',
+      r.status === 403 && r.headers.get('access-control-allow-origin') === null,
+      `status=${r.status}`,
     );
     r = await req(3122, '/health', { origin: ALLOWED_ORIGIN });
     check('other origins are rejected when CORS_ORIGINS is empty', r.status === 403, `status=${r.status}`);
+
+    // ----- Production requires explicit CORS_ORIGINS and fails safely -----
+    await stopBackend(backend);
+    backend = null;
+    console.log('\nMode C: production CORS configuration');
+    backend = await startBackend(3123, { NODE_ENV: 'production', CORS_ORIGINS: '' });
+    check(
+      'production backend refuses to start without CORS_ORIGINS',
+      backend.ok === false && backend.child.exitCode !== null && backend.child.exitCode !== 0,
+      `ok=${backend.ok} exit=${backend.child.exitCode}`,
+    );
+    const missingCorsLogs = backend.getLogs();
+    check(
+      'production CORS failure logs a safe configuration error',
+      /CORS_ORIGINS/.test(missingCorsLogs) && /production/i.test(missingCorsLogs) && !missingCorsLogs.includes(TEST_SECRET),
+      missingCorsLogs.slice(-400),
+    );
+    await stopBackend(backend);
+    backend = null;
+
+    backend = await startBackend(3124, { NODE_ENV: 'production', CORS_ORIGINS: '  ,  ' });
+    check(
+      'production backend rejects comma-only CORS_ORIGINS',
+      backend.ok === false && backend.child.exitCode !== null && backend.child.exitCode !== 0,
+      `ok=${backend.ok} exit=${backend.child.exitCode}`,
+    );
+    await stopBackend(backend);
+    backend = null;
+
+    backend = await startBackend(3125, { NODE_ENV: 'production', CORS_ORIGINS: ALLOWED_ORIGIN });
+    check('production backend starts with explicit CORS_ORIGINS', backend.ok, backend.getLogs().slice(-400));
+    r = await req(3125, '/health', { origin: ALLOWED_ORIGIN });
+    check(
+      'production configured origin is allowed',
+      r.status === 200 && r.headers.get('access-control-allow-origin') === ALLOWED_ORIGIN,
+      `status=${r.status}`,
+    );
+    r = await req(3125, '/health', { origin: ALLOWED_DEV_ORIGIN });
+    check(
+      'production does not add development origins when CORS_ORIGINS is explicit',
+      r.status === 403 && r.headers.get('access-control-allow-origin') === null,
+      `status=${r.status}`,
+    );
+    r = await req(3125, '/health', { origin: PREVIEW_ORIGIN });
+    check(
+      'production does not implicitly allow preview origin',
+      r.status === 403 && r.headers.get('access-control-allow-origin') === null,
+      `status=${r.status}`,
+    );
   } finally {
     await stopBackend(backend);
     if (testRedis) await testRedis.stop();

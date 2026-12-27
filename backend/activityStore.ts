@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { getPostgresStore, markStoresLoaded, queuePersist, registerStoreBridge } from './database.js';
 
 export type ActivityType =
   | 'motion_detected'
@@ -49,7 +50,22 @@ function isValidRecord(value: unknown): value is ActivityRecord {
   );
 }
 
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export async function loadActivityStore(): Promise<void> {
+  const pg = getPostgresStore();
+  if (pg) {
+    try {
+      records = (await pg.loadActivities()).slice(0, MAX_RECORDS);
+      console.log(`Loaded ${records.length} activity record(s) from PostgreSQL`);
+      markStoresLoaded();
+      return;
+    } catch {
+      console.warn('Persistence: could not load activity from PostgreSQL; using JSON fallback');
+    }
+  }
   try {
     const raw = await fs.readFile(FILE, 'utf8');
     const parsed: unknown = JSON.parse(raw);
@@ -63,6 +79,7 @@ export async function loadActivityStore(): Promise<void> {
       console.error('Could not read the activity store:', error);
     }
   }
+  markStoresLoaded();
 }
 
 export function listActivities(): ActivityRecord[] {
@@ -95,6 +112,7 @@ export function addActivity(input: Omit<ActivityRecord, 'id' | 'timestamp'>): Ac
   records.unshift(record);
   if (records.length > MAX_RECORDS) records.length = MAX_RECORDS;
 
+  queuePersist({ type: 'activity.upsert', record: clone(record) });
   scheduleSave();
   return record;
 }
@@ -102,6 +120,7 @@ export function addActivity(input: Omit<ActivityRecord, 'id' | 'timestamp'>): Ac
 export async function clearActivities(): Promise<void> {
   records = [];
   recentKeys.clear();
+  queuePersist({ type: 'activity.clear' });
   await flushNow();
 }
 
@@ -134,3 +153,11 @@ export async function flushNow(): Promise<void> {
     }
   }
 }
+
+registerStoreBridge({
+  snapshot: () => ({ activities: clone(records) }),
+  reload: async () => {
+    await loadActivityStore();
+    await flushNow();
+  },
+});

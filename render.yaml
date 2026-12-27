@@ -25,6 +25,10 @@ services:
         value: socks5://127.0.0.1:1055
       - key: HA_ACCESS_TOKEN
         sync: false
+      - key: ALLOWED_LIGHT_ENTITIES
+        sync: false
+      - key: ALLOWED_SCENE_ENTITIES
+        sync: false
       - key: AI_PROVIDER
         sync: false
       - key: AI_API_KEY
@@ -61,3 +65,9 @@ services:
         value: "true"
       - key: AUTH_REFRESH_COOKIE_SAMESITE
         value: "none"
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL_CA_PATH
+        value: /app/certs/prod-ca-2021.crt
+      - key: DATABASE_SSL_REJECT_UNAUTHORIZED
+        value: "true"

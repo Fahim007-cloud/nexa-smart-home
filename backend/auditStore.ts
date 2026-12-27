@@ -1,12 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { withRedis } from './redis.js';
-import type {
-  AuditEvent,
-  AuditEventType,
-  AuditSeverity,
-  SecurityAlert,
-  SecurityAlertSeverity,
-  SecurityAlertType,
+import {
+  AUDIT_ACTOR_TYPES,
+  AUDIT_CATEGORIES,
+  AUDIT_EVENT_TYPES,
+  AUDIT_RESULTS,
+  AUDIT_SEVERITIES,
+  SECURITY_ALERT_SEVERITIES,
+  SECURITY_ALERT_TYPES,
+  resolveAuditActorType,
+  resolveAuditCategory,
+  type AuditActorType,
+  type AuditCategory,
+  type AuditEvent,
+  type AuditEventType,
+  type AuditMetadataValue,
+  type AuditResult,
+  type AuditSeverity,
+  type SecurityAlert,
+  type SecurityAlertSeverity,
+  type SecurityAlertType,
 } from './auditTypes.js';
 
 // Redis-backed audit storage. Uses the existing shared Redis connection from
@@ -241,6 +254,9 @@ export async function claimAlertCooldown(
 export interface AuditQueryOptions {
   eventType?: AuditEventType | undefined;
   severity?: AuditSeverity | undefined;
+  category?: AuditCategory | undefined;
+  actorType?: AuditActorType | undefined;
+  result?: AuditResult | undefined;
   fromMs?: number | undefined;
   toMs?: number | undefined;
   page: number;
@@ -252,14 +268,94 @@ export interface AuditQueryResult {
   total: number;
 }
 
-function parseAuditJson<T>(raw: string | null): T | null {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isOptionalString(record: Record<string, unknown>, key: string): boolean {
+  return record[key] === undefined || typeof record[key] === 'string';
+}
+
+function isValidTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function isValidMetadata(value: unknown): value is Record<string, AuditMetadataValue> {
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (!key) return false;
+    const item = value[key];
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') continue;
+    if (typeof item === 'number' && Number.isFinite(item)) continue;
+    return false;
+  }
+  return true;
+}
+
+function parseStoredAuditEvent(raw: string | null): AuditEvent | null {
   if (!raw) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as T;
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
+  if (!isPlainObject(parsed)) return null;
+  if (!isNonEmptyString(parsed.id)) return null;
+  if (!isValidTimestamp(parsed.timestamp)) return null;
+  if (typeof parsed.eventType !== 'string' || !(AUDIT_EVENT_TYPES as readonly string[]).includes(parsed.eventType)) return null;
+  if (typeof parsed.severity !== 'string' || !(AUDIT_SEVERITIES as readonly string[]).includes(parsed.severity)) return null;
+  if (!isNonEmptyString(parsed.requestId)) return null;
+  if (!isNonEmptyString(parsed.action)) return null;
+  if (typeof parsed.result !== 'string' || !(AUDIT_RESULTS as readonly string[]).includes(parsed.result)) return null;
+  if (!isValidMetadata(parsed.metadata)) return null;
+
+  // category, actorType and reasonCode are optional for backward compatibility
+  // with legitimate older records. When present they must have the right type.
+  if (parsed.category !== undefined) {
+    if (typeof parsed.category !== 'string' || !(AUDIT_CATEGORIES as readonly string[]).includes(parsed.category)) return null;
+  }
+  if (parsed.actorType !== undefined) {
+    if (typeof parsed.actorType !== 'string' || !(AUDIT_ACTOR_TYPES as readonly string[]).includes(parsed.actorType)) return null;
+  }
+  for (const key of ['actor', 'sessionId', 'clientIp', 'resourceId', 'reasonCode'] as const) {
+    if (!isOptionalString(parsed, key)) return null;
+  }
+
+  return parsed as unknown as AuditEvent;
+}
+
+function parseStoredAlert(raw: string | null): SecurityAlert | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  if (!isNonEmptyString(parsed.id)) return null;
+  if (!isValidTimestamp(parsed.timestamp)) return null;
+  if (typeof parsed.alertType !== 'string' || !(SECURITY_ALERT_TYPES as readonly string[]).includes(parsed.alertType)) return null;
+  if (typeof parsed.severity !== 'string' || !(SECURITY_ALERT_SEVERITIES as readonly string[]).includes(parsed.severity)) return null;
+  if (typeof parsed.message !== 'string') return null;
+  if (!isNonEmptyString(parsed.requestId)) return null;
+  if (typeof parsed.count !== 'number' || !Number.isFinite(parsed.count)) return null;
+  if (typeof parsed.threshold !== 'number' || !Number.isFinite(parsed.threshold)) return null;
+  if (typeof parsed.windowSeconds !== 'number' || !Number.isFinite(parsed.windowSeconds)) return null;
+  if (parsed.metadata !== undefined && !isValidMetadata(parsed.metadata)) return null;
+  return parsed as unknown as SecurityAlert;
+}
+
+function compareAuditItemsDesc<T extends { timestamp: string; id: string }>(a: T, b: T): number {
+  const left = Date.parse(a.timestamp);
+  const right = Date.parse(b.timestamp);
+  if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return right - left;
+  return String(b.id).localeCompare(String(a.id));
 }
 
 export async function queryAuditEvents(options: AuditQueryOptions): Promise<AuditQueryResult> {
@@ -280,20 +376,20 @@ export async function queryAuditEvents(options: AuditQueryOptions): Promise<Audi
       const keys = batch.map((member) => `${prefix}event:${eventIdFromMember(member)}`);
       const raws = await redis.mget(...keys);
       for (const raw of raws) {
-        const event = parseAuditJson<AuditEvent>(raw);
+        const event = parseStoredAuditEvent(raw);
         if (!event) continue;
         if (options.eventType && event.eventType !== options.eventType) continue;
         if (options.severity && event.severity !== options.severity) continue;
+        if (options.category && resolveAuditCategory(event) !== options.category) continue;
+        if (options.actorType && resolveAuditActorType(event) !== options.actorType) continue;
+        if (options.result && event.result !== options.result) continue;
         result.push(event);
       }
     }
     return result;
   });
 
-  events.sort((a, b) => {
-    const diff = Date.parse(b.timestamp) - Date.parse(a.timestamp);
-    return diff !== 0 ? diff : b.id.localeCompare(a.id);
-  });
+  events.sort(compareAuditItemsDesc);
 
   const start = (options.page - 1) * options.pageSize;
   return { events: events.slice(start, start + options.pageSize), total: events.length };
@@ -326,17 +422,14 @@ async function loadAlertsInRange(fromMs?: number, toMs?: number): Promise<Securi
       const keys = batch.map((member) => `${prefix}alert:${eventIdFromMember(member)}`);
       const raws = await redis.mget(...keys);
       for (const raw of raws) {
-        const alert = parseAuditJson<SecurityAlert>(raw);
+        const alert = parseStoredAlert(raw);
         if (alert) result.push(alert);
       }
     }
     return result;
   });
 
-  alerts.sort((a, b) => {
-    const diff = Date.parse(b.timestamp) - Date.parse(a.timestamp);
-    return diff !== 0 ? diff : b.id.localeCompare(a.id);
-  });
+  alerts.sort(compareAuditItemsDesc);
   return alerts;
 }
 

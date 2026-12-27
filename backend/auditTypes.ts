@@ -4,7 +4,25 @@
 export const AUDIT_SEVERITIES = ['INFO', 'WARN', 'ERROR', 'CRITICAL'] as const;
 export type AuditSeverity = (typeof AUDIT_SEVERITIES)[number];
 
-export type AuditResult = 'SUCCESS' | 'FAILURE';
+export const AUDIT_RESULTS = ['SUCCESS', 'FAILURE', 'REJECTED'] as const;
+export type AuditResult = (typeof AUDIT_RESULTS)[number];
+
+export const AUDIT_CATEGORIES = [
+  'auth',
+  'session',
+  'device',
+  'automation',
+  'schedule',
+  'timer',
+  'override',
+  'ai',
+  'activity',
+  'security',
+] as const;
+export type AuditCategory = (typeof AUDIT_CATEGORIES)[number];
+
+export const AUDIT_ACTOR_TYPES = ['admin', 'ai', 'automation', 'scheduler', 'system'] as const;
+export type AuditActorType = (typeof AUDIT_ACTOR_TYPES)[number];
 
 export const AUDIT_EVENT_TYPES = [
   // Authentication
@@ -47,6 +65,41 @@ export const AUDIT_EVENT_TYPES = [
   'automation.disabled',
   'automation.execution.success',
   'automation.execution.failure',
+  'automation.rejected',
+  'automation.history.cleared',
+  // F4: Schedules
+  'schedule.created',
+  'schedule.updated',
+  'schedule.enabled',
+  'schedule.disabled',
+  'schedule.deleted',
+  'schedule.execution.success',
+  'schedule.execution.failure',
+  'schedule.execution.rejected',
+  'schedule.rejected',
+  // F4: Timers
+  'timer.created',
+  'timer.updated',
+  'timer.cancelled',
+  'timer.execution.success',
+  'timer.execution.failure',
+  'timer.execution.rejected',
+  'timer.rejected',
+  // F4: Manual overrides
+  'override.created',
+  'override.updated',
+  'override.deleted',
+  'override.expired',
+  'override.rejected',
+  // F4: AI actions and proposals
+  'ai.proposal.created',
+  'ai.proposal.confirmed',
+  'ai.proposal.rejected',
+  'ai.action.executed',
+  'ai.action.failed',
+  'ai.action.rejected',
+  // F4: Activity history deletion
+  'activity.cleared',
   // Security
   'security.rate_limit.exceeded',
   'security.invalid_input',
@@ -94,6 +147,41 @@ export const AUDIT_SEVERITY_BY_TYPE: Record<AuditEventType, AuditSeverity> = {
   'automation.disabled': 'INFO',
   'automation.execution.success': 'INFO',
   'automation.execution.failure': 'ERROR',
+  'automation.rejected': 'WARN',
+  'automation.history.cleared': 'INFO',
+
+  'schedule.created': 'INFO',
+  'schedule.updated': 'INFO',
+  'schedule.enabled': 'INFO',
+  'schedule.disabled': 'INFO',
+  'schedule.deleted': 'INFO',
+  'schedule.execution.success': 'INFO',
+  'schedule.execution.failure': 'ERROR',
+  'schedule.execution.rejected': 'WARN',
+  'schedule.rejected': 'WARN',
+
+  'timer.created': 'INFO',
+  'timer.updated': 'INFO',
+  'timer.cancelled': 'INFO',
+  'timer.execution.success': 'INFO',
+  'timer.execution.failure': 'ERROR',
+  'timer.execution.rejected': 'WARN',
+  'timer.rejected': 'WARN',
+
+  'override.created': 'INFO',
+  'override.updated': 'INFO',
+  'override.deleted': 'INFO',
+  'override.expired': 'INFO',
+  'override.rejected': 'WARN',
+
+  'ai.proposal.created': 'INFO',
+  'ai.proposal.confirmed': 'INFO',
+  'ai.proposal.rejected': 'WARN',
+  'ai.action.executed': 'INFO',
+  'ai.action.failed': 'ERROR',
+  'ai.action.rejected': 'WARN',
+
+  'activity.cleared': 'INFO',
 
   'security.rate_limit.exceeded': 'WARN',
   'security.invalid_input': 'WARN',
@@ -107,15 +195,37 @@ export interface AuditEvent {
   id: string;
   timestamp: string;
   eventType: AuditEventType;
+  category: AuditCategory;
   severity: AuditSeverity;
   requestId: string;
   actor?: string;
+  actorType: AuditActorType;
   sessionId?: string;
   clientIp?: string;
   action: string;
   resourceId?: string;
   result: AuditResult;
+  reasonCode?: string;
   metadata: Record<string, AuditMetadataValue>;
+}
+
+export function resolveAuditCategory(event: {
+  eventType: AuditEventType;
+  category?: AuditCategory | undefined;
+}): AuditCategory {
+  if (event.category) return event.category;
+  const prefix = event.eventType.split('.')[0] || '';
+  return (AUDIT_CATEGORIES as readonly string[]).includes(prefix)
+    ? (prefix as AuditCategory)
+    : 'security';
+}
+
+export function resolveAuditActorType(event: {
+  actorType?: AuditActorType | undefined;
+  actor?: string | undefined;
+}): AuditActorType {
+  if (event.actorType) return event.actorType;
+  return event.actor ? 'admin' : 'system';
 }
 
 export const SECURITY_ALERT_SEVERITIES = ['WARN', 'ERROR', 'CRITICAL'] as const;

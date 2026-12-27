@@ -28,7 +28,7 @@ export function getJwtSecret(): string {
 }
 
 const DEFAULT_ACCESS_TOKEN_SECONDS = 300;
-const MAX_ACCESS_TOKEN_SECONDS = 600;
+export const MAX_ACCESS_TOKEN_SECONDS = 600;
 
 function parseDurationSeconds(raw: string): number | null {
   const match = /^(\d+)\s*([smhd])?$/i.exec(raw.trim());

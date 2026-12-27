@@ -59,6 +59,8 @@ export const WS_TICKET_TTL_MS = 30_000;
 
 export interface WsTicketRecord {
   jti: string;
+  email: string;
+  mfaEpoch: number;
   sessionExpiresAt: number;
   expiresAt: number;
   fid?: string;
@@ -94,11 +96,19 @@ function wsTicketReuseKey(ticket: string): string {
   return `${keyPrefix()}wsticket-used:${wsTicketHash(ticket)}`;
 }
 
-export async function issueWsTicket(auth: { jti: string; exp: number; fid?: string }): Promise<{ ticket: string; expiresInSeconds: number }> {
+export async function issueWsTicket(auth: {
+  jti: string;
+  exp: number;
+  email: string;
+  fid?: string;
+  mfaEpoch?: number;
+}): Promise<{ ticket: string; expiresInSeconds: number }> {
   const ticket = randomBytes(32).toString('base64url');
   const now = Date.now();
   const record: WsTicketRecord = {
     jti: auth.jti,
+    email: auth.email,
+    mfaEpoch: auth.mfaEpoch ?? 0,
     sessionExpiresAt: auth.exp * 1000,
     expiresAt: now + WS_TICKET_TTL_MS,
     ...(auth.fid ? { fid: auth.fid } : {}),
@@ -134,8 +144,20 @@ export async function consumeWsTicketDetailed(ticket: string): Promise<WsTicketC
     return { ok: false, reason: 'invalid' };
   }
   if (!parsed || typeof parsed !== 'object') return { ok: false, reason: 'invalid' };
-  const { jti, sessionExpiresAt, expiresAt, fid } = parsed as Record<string, unknown>;
-  if (typeof jti !== 'string' || !jti || typeof sessionExpiresAt !== 'number' || typeof expiresAt !== 'number') {
+  const { jti, email, mfaEpoch, sessionExpiresAt, expiresAt, fid } = parsed as Record<string, unknown>;
+  if (
+    typeof jti !== 'string' ||
+    !jti ||
+    typeof email !== 'string' ||
+    !email ||
+    typeof mfaEpoch !== 'number' ||
+    !Number.isFinite(mfaEpoch) ||
+    mfaEpoch < 0 ||
+    typeof sessionExpiresAt !== 'number' ||
+    !Number.isFinite(sessionExpiresAt) ||
+    typeof expiresAt !== 'number' ||
+    !Number.isFinite(expiresAt)
+  ) {
     return { ok: false, reason: 'invalid' };
   }
 
@@ -147,6 +169,8 @@ export async function consumeWsTicketDetailed(ticket: string): Promise<WsTicketC
     ok: true,
     record: {
       jti,
+      email,
+      mfaEpoch,
       sessionExpiresAt,
       expiresAt,
       ...(typeof fid === 'string' && fid ? { fid } : {}),

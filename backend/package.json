@@ -9,6 +9,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start:prod": "node dist/server.js",
     "typecheck": "tsc --noEmit",
+    "db:migrate": "tsx scripts/db-migrate.ts",
+    "db:import-json": "tsx scripts/migrate-json-to-postgres.ts",
     "set-password": "tsx scripts/set-password.ts"
   },
   "keywords": [],
@@ -24,6 +26,7 @@
     "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
     "node-fetch": "^3.3.2",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "socks-proxy-agent": "^10.1.0",
     "ws": "^8.23.1",
@@ -35,8 +38,10 @@
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.2",
+    "pg-mem": "^3.0.14",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

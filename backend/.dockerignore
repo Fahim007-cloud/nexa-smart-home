@@ -5,6 +5,9 @@ coverage
 .env.*
 !.env.example
 data
+# Bundle only the public Supabase CA certificate, never other local certs or keys.
+certs/*
+!certs/prod-ca-2021.crt
 scripts
 *.log
 npm-debug.log*

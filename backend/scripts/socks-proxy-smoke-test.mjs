@@ -196,6 +196,7 @@ async function startBackend(port, extraEnv) {
       DATA_DIR: dataDir,
       // Always use the disposable test Redis, never a production REDIS_URL.
       REDIS_URL: testRedis ? testRedis.url : '',
+      ALLOWED_LIGHT_ENTITIES: 'light.test',
       ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
