@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv } from './test-isolation.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -219,7 +220,7 @@ async function startBackend(envOverrides = {}) {
   const port = await freePort();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexa-f2-'));
   const env = {
-    ...process.env,
+    ...createIsolatedEnv(),
     NODE_ENV: 'test',
     PORT: String(port),
     DATA_DIR: dataDir,
@@ -236,7 +237,6 @@ async function startBackend(envOverrides = {}) {
     AI_MODEL: 'mock-model',
     AI_BASE_URL: aiUrl,
     REDIS_URL: testRedis.url,
-    DATABASE_URL: '',
     STORAGE_BACKEND: 'json',
     ALLOWED_LIGHT_ENTITIES: '',
     ALLOWED_SCENE_ENTITIES: '',

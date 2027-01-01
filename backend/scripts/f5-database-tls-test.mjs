@@ -13,6 +13,7 @@ import {
   initDatabase,
   shutdownDatabase,
 } from '../database.ts';
+import { enableTestIsolation } from './test-isolation.mjs';
 
 // Generate all test certificates in a temporary directory outside the repository.
 // No private key is read from or written to the repository.
@@ -70,6 +71,10 @@ function generateTestCertificates(dir) {
     serverKeyPath: path.join(dir, 'server.key'),
   };
 }
+
+// Use local test certificates and a fake remote hostname only; the isolation
+// guard runs before any real pool is created.
+enableTestIsolation();
 
 const ENV_KEYS = [
   'DATABASE_URL',
@@ -318,6 +323,10 @@ try {
     ['sslrootcert', 'postgres://nexa_test:not-a-real-password@db.example.test:5432/nexa?sslrootcert=/tmp/ca.crt'],
     ['sslnegotiation', 'postgres://nexa_test:not-a-real-password@db.example.test:5432/nexa?sslnegotiation=direct'],
     [
+      'duplicate sslmode',
+      'postgres://nexa_test:not-a-real-password@db.example.test:5432/nexa?sslmode=disable&sslmode=require',
+    ],
+    [
       'query host with malformed authority',
       'postgres://nexa_test:not-a-real-password@/nexa?host=remote.example.test&sslmode=no-verify',
     ],
@@ -331,6 +340,17 @@ try {
       catchesTlsConfigError(() => getDatabaseSslConfig(), 'not allowed'),
     );
   }
+
+  // Conflicting duplicate host parameters must fail closed rather than letting
+  // the last parser value bypass the localhost TLS exemption.
+  setRemoteEnv();
+  process.env.DATABASE_URL =
+    'postgres://nexa_test:not-a-real-password@localhost:5432/nexa?host=localhost&host=remote.example.test';
+  process.env.DATABASE_SSL_CA_PATH = caPath;
+  check(
+    'conflicting duplicate host parameters are rejected before TLS classification',
+    catchesTlsConfigError(() => getDatabaseSslConfig(), 'conflicting duplicate host'),
+  );
 
   // Existing localhost behavior stays JSON/plain-compatible without TLS.
   setRemoteEnv();

@@ -84,12 +84,14 @@ export const AUDIT_EVENT_TYPES = [
   'timer.execution.success',
   'timer.execution.failure',
   'timer.execution.rejected',
+  'timer.rollback.failure',
   'timer.rejected',
   // F4: Manual overrides
   'override.created',
   'override.updated',
   'override.deleted',
   'override.expired',
+  'override.rollback.failure',
   'override.rejected',
   // F4: AI actions and proposals
   'ai.proposal.created',
@@ -166,12 +168,14 @@ export const AUDIT_SEVERITY_BY_TYPE: Record<AuditEventType, AuditSeverity> = {
   'timer.execution.success': 'INFO',
   'timer.execution.failure': 'ERROR',
   'timer.execution.rejected': 'WARN',
+  'timer.rollback.failure': 'ERROR',
   'timer.rejected': 'WARN',
 
   'override.created': 'INFO',
   'override.updated': 'INFO',
   'override.deleted': 'INFO',
   'override.expired': 'INFO',
+  'override.rollback.failure': 'ERROR',
   'override.rejected': 'WARN',
 
   'ai.proposal.created': 'INFO',

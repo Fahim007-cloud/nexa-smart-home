@@ -1,6 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { getPostgresStore, markStoresLoaded, queuePersist, registerStoreBridge } from './database.js';
+import {
+  getPostgresStore,
+  markStoresLoaded,
+  queuePersist,
+  queuePersistBatch,
+  registerStoreBridge,
+} from './database.js';
+import type { PersistOperation } from './postgresStore.js';
 
 export type TriggerType =
   | 'motion_detected'
@@ -208,17 +215,16 @@ export function findAutomation(id: string): Automation | undefined {
 
 export function upsertAutomation(input: Automation): Automation {
   const index = store.automations.findIndex((a) => a.id === input.id);
-  if (index >= 0) {
-    store.automations[index] = input;
-  } else {
-    store.automations.push(input);
-  }
-  const sortOrder = store.automations.findIndex((a) => a.id === input.id);
+  const nextAutomations = index >= 0
+    ? store.automations.map((automation, i) => (i === index ? input : automation))
+    : [...store.automations, input];
+  const sortOrder = nextAutomations.findIndex((a) => a.id === input.id);
   queuePersist({
     type: 'automation.upsert',
     automation: clone(input),
-    sortOrder: sortOrder < 0 ? store.automations.length : sortOrder,
+    sortOrder: sortOrder < 0 ? nextAutomations.length : sortOrder,
   });
+  store.automations = nextAutomations;
   scheduleSave();
   return input;
 }
@@ -226,19 +232,22 @@ export function upsertAutomation(input: Automation): Automation {
 export function removeAutomation(id: string): boolean {
   const index = store.automations.findIndex((a) => a.id === id);
   if (index < 0) return false;
-  store.automations.splice(index, 1);
-  store.overrides = store.overrides.map((o) => ({
+  const nextAutomations = store.automations.filter((_, i) => i !== index);
+  const nextOverrides = store.overrides.map((o) => ({
     ...o,
     automationIds: o.automationIds.filter((a) => a !== id),
   }));
-  queuePersist({ type: 'automation.delete', id });
-  store.overrides.forEach((override, overrideIndex) => {
-    queuePersist({
+  const operations: PersistOperation[] = [{ type: 'automation.delete', id }];
+  nextOverrides.forEach((override, overrideIndex) => {
+    operations.push({
       type: 'override.upsert',
       override: clone(override),
       sortOrder: overrideIndex,
     });
   });
+  queuePersistBatch(operations);
+  store.automations = nextAutomations;
+  store.overrides = nextOverrides;
   scheduleSave();
   return true;
 }
@@ -253,17 +262,16 @@ export function findSchedule(id: string): Schedule | undefined {
 
 export function upsertSchedule(input: Schedule): Schedule {
   const index = store.schedules.findIndex((s) => s.id === input.id);
-  if (index >= 0) {
-    store.schedules[index] = input;
-  } else {
-    store.schedules.push(input);
-  }
-  const sortOrder = store.schedules.findIndex((s) => s.id === input.id);
+  const nextSchedules = index >= 0
+    ? store.schedules.map((schedule, i) => (i === index ? input : schedule))
+    : [...store.schedules, input];
+  const sortOrder = nextSchedules.findIndex((s) => s.id === input.id);
   queuePersist({
     type: 'schedule.upsert',
     schedule: clone(input),
-    sortOrder: sortOrder < 0 ? store.schedules.length : sortOrder,
+    sortOrder: sortOrder < 0 ? nextSchedules.length : sortOrder,
   });
+  store.schedules = nextSchedules;
   scheduleSave();
   return input;
 }
@@ -271,8 +279,8 @@ export function upsertSchedule(input: Schedule): Schedule {
 export function removeSchedule(id: string): boolean {
   const index = store.schedules.findIndex((s) => s.id === id);
   if (index < 0) return false;
-  store.schedules.splice(index, 1);
   queuePersist({ type: 'schedule.delete', id });
+  store.schedules = store.schedules.filter((_, i) => i !== index);
   scheduleSave();
   return true;
 }
@@ -289,42 +297,63 @@ export function addOverride(input: {
 }): ManualOverride {
   const existing = store.overrides.find((o) => o.entityId === input.entityId);
   if (existing) {
-    existing.until = new Date(Date.now() + input.minutes * 60_000).toISOString();
-    existing.automationIds = Array.from(
-      new Set([...existing.automationIds, ...input.automationIds]),
-    );
+    const updated: ManualOverride = {
+      ...existing,
+      until: new Date(Date.now() + input.minutes * 60_000).toISOString(),
+      automationIds: Array.from(
+        new Set([...existing.automationIds, ...input.automationIds]),
+      ),
+    };
     const existingIndex = store.overrides.findIndex((o) => o.id === existing.id);
     queuePersist({
       type: 'override.upsert',
-      override: clone(existing),
+      override: clone(updated),
       sortOrder: existingIndex,
     });
+    store.overrides = store.overrides.map((override, i) => (i === existingIndex ? updated : override));
     scheduleSave();
-    return existing;
+    return updated;
   }
   const override: ManualOverride = {
     id: makeId('override'),
     entityId: input.entityId,
     entityName: input.entityName,
-    automationIds: input.automationIds,
+    automationIds: [...input.automationIds],
     until: new Date(Date.now() + input.minutes * 60_000).toISOString(),
     createdAt: new Date().toISOString(),
   };
-  store.overrides.push(override);
+  const nextOverrides = [...store.overrides, override];
   queuePersist({
     type: 'override.upsert',
     override: clone(override),
-    sortOrder: store.overrides.length - 1,
+    sortOrder: nextOverrides.length - 1,
   });
+  store.overrides = nextOverrides;
   scheduleSave();
   return override;
+}
+
+export function restoreOverride(previous: ManualOverride): void {
+  const index = store.overrides.findIndex((override) => override.id === previous.id);
+  const nextOverrides =
+    index >= 0
+      ? store.overrides.map((override, i) => (i === index ? clone(previous) : override))
+      : [...store.overrides, clone(previous)];
+  const sortOrder = nextOverrides.findIndex((override) => override.id === previous.id);
+  queuePersist({
+    type: 'override.upsert',
+    override: clone(previous),
+    sortOrder: sortOrder < 0 ? nextOverrides.length : sortOrder,
+  });
+  store.overrides = nextOverrides;
+  scheduleSave();
 }
 
 export function removeOverride(id: string): boolean {
   const index = store.overrides.findIndex((o) => o.id === id);
   if (index < 0) return false;
-  store.overrides.splice(index, 1);
   queuePersist({ type: 'override.delete', id });
+  store.overrides = store.overrides.filter((_, i) => i !== index);
   scheduleSave();
   return true;
 }
@@ -332,13 +361,11 @@ export function removeOverride(id: string): boolean {
 export function pruneOverrides(): ManualOverride[] {
   const now = Date.now();
   const removed = store.overrides.filter((o) => new Date(o.until).getTime() <= now);
-  store.overrides = store.overrides.filter((o) => new Date(o.until).getTime() > now);
-  if (removed.length > 0) {
-    for (const override of removed) {
-      queuePersist({ type: 'override.delete', id: override.id });
-    }
-    scheduleSave();
-  }
+  const remaining = store.overrides.filter((o) => new Date(o.until).getTime() > now);
+  if (removed.length === 0) return remaining;
+  queuePersistBatch(removed.map((override): PersistOperation => ({ type: 'override.delete', id: override.id })));
+  store.overrides = remaining;
+  scheduleSave();
   return store.overrides;
 }
 
@@ -358,16 +385,16 @@ export function addHistory(input: {
     timestamp: new Date().toISOString(),
     ...input,
   };
-  store.history.unshift(entry);
-  if (store.history.length > MAX_HISTORY) store.history.length = MAX_HISTORY;
+  const nextHistory = [entry, ...store.history].slice(0, MAX_HISTORY);
   queuePersist({ type: 'history.insert', entry: clone(entry) });
+  store.history = nextHistory;
   scheduleSave();
   return entry;
 }
 
 export function clearHistory(): void {
-  store.history = [];
   queuePersist({ type: 'history.clear' });
+  store.history = [];
   scheduleSave();
 }
 

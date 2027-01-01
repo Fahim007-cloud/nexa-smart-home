@@ -28,6 +28,9 @@ dist-ssr
 .env.*
 !.env.example
 
+# Local production environment file (never commit)
+.env.production
+
 # Backend TLS trust certificates: track only the public Supabase Root 2021 CA.
 backend/certs/*
 !backend/certs/prod-ca-2021.crt

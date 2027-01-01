@@ -22,6 +22,12 @@ import type {
 } from './automationStore.js';
 import type { EnergySample } from './energyStore.js';
 import type { LightTimer } from './timerStore.js';
+import { assertDatabaseHostAllowed } from './testIsolation.js';
+import {
+  PostgresConnectionStringError,
+  getPostgresConnectionHost,
+  isLoopbackPostgresHost,
+} from './postgresConnectionString.js';
 
 // Server-side PostgreSQL storage manager with a durable JSON outbox.
 // - Every mutation is written to DATA_DIR/db-outbox.json before it is treated as
@@ -57,6 +63,8 @@ export interface StoreBridge {
 export interface DatabaseDiagnostics {
   configured: boolean;
   connected: boolean;
+  strictMode: boolean;
+  writesAvailable: boolean;
   mode: StorageMode;
   activeBackend: 'json' | 'json-fallback' | 'postgres';
   fallbackActive: boolean;
@@ -77,6 +85,24 @@ export class DatabaseTlsConfigError extends Error {
     super(message);
     this.name = 'DatabaseTlsConfigError';
   }
+}
+
+export class DatabasePersistenceError extends Error {
+  readonly code = 'DATABASE_PERSISTENCE_UNAVAILABLE';
+
+  constructor() {
+    super('Persistent storage is unavailable; the operation was not saved.');
+    this.name = 'DatabasePersistenceError';
+  }
+}
+
+export function isDatabasePersistenceError(error: unknown): error is DatabasePersistenceError {
+  return (
+    error instanceof DatabasePersistenceError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      (error as { code?: unknown }).code === 'DATABASE_PERSISTENCE_UNAVAILABLE')
+  );
 }
 
 export type DatabaseSslConfig =
@@ -159,25 +185,8 @@ function outboxFilePath(): string {
   return path.join(dataDirPath(), OUTBOX_FILE_NAME);
 }
 
-function getConnectionHostname(connectionString: string): string | null {
-  try {
-    const parsed = new URL(connectionString);
-    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') return null;
-    const rawHost = parsed.searchParams.get('host')?.trim() || parsed.hostname;
-    if (!rawHost || rawHost.startsWith('/')) return null;
-    const host = decodeURIComponent(rawHost).replace(/^\[|\]$/g, '').toLowerCase();
-    return host || null;
-  } catch {
-    return null;
-  }
-}
-
-function isLocalDatabaseHost(connectionString: string, host: string | null): boolean {
-  if (host !== null) return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-  return (
-    /^postgres(ql)?:\/\/[^/]*@?(localhost|127\.0\.0\.1)([:/]|$)/i.test(connectionString) ||
-    /@(localhost|127\.0\.0\.1)([:/]|$)/i.test(connectionString)
-  );
+function isLocalDatabaseHost(host: string | null): boolean {
+  return isLoopbackPostgresHost(host);
 }
 
 function normalizeCaBundle(raw: string, source: string): string {
@@ -196,9 +205,9 @@ function normalizeCaBundle(raw: string, source: string): string {
   return `${blocks.join('\n')}\n`;
 }
 
-function loadTrustedCaCertificate(): string | undefined {
-  const caPathSetting = (process.env.DATABASE_SSL_CA_PATH || '').trim();
-  const caCertSetting = (process.env.DATABASE_SSL_CA_CERT || '').trim();
+function loadTrustedCaCertificate(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const caPathSetting = (env.DATABASE_SSL_CA_PATH || '').trim();
+  const caCertSetting = (env.DATABASE_SSL_CA_CERT || '').trim();
   if (caPathSetting && caCertSetting) {
     throw new DatabaseTlsConfigError('Set only one of DATABASE_SSL_CA_PATH or DATABASE_SSL_CA_CERT.');
   }
@@ -215,50 +224,34 @@ function loadTrustedCaCertificate(): string | undefined {
   return undefined;
 }
 
-const TLS_OVERRIDE_URL_PARAMETERS = new Set([
-  'ssl',
-  'sslmode',
-  'sslrootcert',
-  'sslcert',
-  'sslkey',
-  'uselibpqcompat',
-  'sslnegotiation',
-]);
-
-function assertNoTlsOptionsInConnectionString(connectionString: string): void {
-  const hashStart = connectionString.indexOf('#');
-  const queryStart = connectionString.slice(0, hashStart === -1 ? undefined : hashStart).indexOf('?');
-  if (queryStart === -1) return;
-  const query = connectionString.slice(queryStart + 1, hashStart === -1 ? undefined : hashStart);
-  for (const key of new URLSearchParams(query).keys()) {
-    if (TLS_OVERRIDE_URL_PARAMETERS.has(key.toLowerCase())) {
-      throw new DatabaseTlsConfigError(
-        'PostgreSQL TLS options in DATABASE_URL are not allowed; remove ssl/sslmode parameters and use DATABASE_SSL_CA_PATH or DATABASE_SSL_CA_CERT.',
-      );
-    }
-  }
-}
-
 export function getDatabaseSslConfig(
   connectionString = (process.env.DATABASE_URL || '').trim(),
+  env: NodeJS.ProcessEnv = process.env,
 ): DatabaseSslConfig {
-  const host = getConnectionHostname(connectionString);
-  if (isLocalDatabaseHost(connectionString, host)) return false;
-  assertNoTlsOptionsInConnectionString(connectionString);
+  let host: string | null;
+  try {
+    host = getPostgresConnectionHost(connectionString);
+  } catch (error) {
+    if (error instanceof PostgresConnectionStringError) {
+      throw new DatabaseTlsConfigError(error.message);
+    }
+    throw error;
+  }
+  if (isLocalDatabaseHost(host)) return false;
 
-  const sslSetting = (process.env.DATABASE_SSL || '').trim().toLowerCase();
+  const sslSetting = (env.DATABASE_SSL || '').trim().toLowerCase();
   if (['false', '0', 'disable', 'disabled', 'off', 'no'].includes(sslSetting)) {
     throw new DatabaseTlsConfigError('PostgreSQL TLS cannot be disabled for non-local hosts; remove DATABASE_SSL=false.');
   }
 
-  const rejectSetting = (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
+  const rejectSetting = (env.DATABASE_SSL_REJECT_UNAUTHORIZED || '').trim().toLowerCase();
   if (rejectSetting && rejectSetting !== 'true') {
     throw new DatabaseTlsConfigError(
       'PostgreSQL TLS certificate verification cannot be disabled; remove DATABASE_SSL_REJECT_UNAUTHORIZED or set it to true.',
     );
   }
 
-  const ca = loadTrustedCaCertificate();
+  const ca = loadTrustedCaCertificate(env);
   const servername = host && isIP(host) === 0 ? host : undefined;
   return {
     rejectUnauthorized: true,
@@ -289,6 +282,14 @@ export function isDatabaseConnected(): boolean {
   return connected && store !== null;
 }
 
+export function isProductionPersistenceStrict(): boolean {
+  return process.env.NODE_ENV === 'production' && isPostgresConfigured();
+}
+
+export function isDatabaseWriteAvailable(): boolean {
+  return !isPostgresConfigured() || isDatabaseConnected() || !isProductionPersistenceStrict();
+}
+
 export function getStorageMode(): StorageMode {
   return isDatabaseConnected() ? 'postgres' : 'json';
 }
@@ -309,6 +310,10 @@ function logActiveStorage(): void {
   }
   if (isDatabaseConnected()) {
     console.log(`Persistence: active storage backend = PostgreSQL (durable outbox pending: ${outboxEntries.length})`);
+  } else if (isProductionPersistenceStrict()) {
+    console.log(
+      `Persistence: PostgreSQL disconnected (production writes disabled; durable outbox pending: ${outboxEntries.length})`,
+    );
   } else {
     console.log(
       `Persistence: active storage backend = JSON fallback (PostgreSQL disconnected; durable outbox pending: ${outboxEntries.length})`,
@@ -323,6 +328,8 @@ export function getDatabaseDiagnostics(): DatabaseDiagnostics {
   return {
     configured,
     connected: isConnected,
+    strictMode: isProductionPersistenceStrict(),
+    writesAvailable: isDatabaseWriteAvailable(),
     mode: isConnected ? 'postgres' : 'json',
     activeBackend: activeBackendName(),
     fallbackActive: configured && !isConnected,
@@ -614,12 +621,15 @@ function ensureOutboxLoaded(): void {
   }
 }
 
-function persistOutboxSync(): boolean {
+function persistOutboxSync(
+  entries: OutboxEntry[] = outboxEntries,
+  nextSeq: number = outboxNextSeq,
+): boolean {
   try {
     const file = outboxFilePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tempFile = `${file}.tmp`;
-    const payload: OutboxFileShape = { version: 1, nextSeq: outboxNextSeq, entries: outboxEntries };
+    const payload: OutboxFileShape = { version: 1, nextSeq, entries };
     fs.writeFileSync(tempFile, JSON.stringify(payload, null, 2), 'utf8');
     fs.renameSync(tempFile, file);
     outboxWriteHealthy = true;
@@ -655,8 +665,18 @@ function operationKey(operation: PersistOperation): string | null {
   }
 }
 
-function appendPersistedOperation(operation: PersistOperation): void {
-  ensureOutboxLoaded();
+interface PendingOutboxState {
+  entries: OutboxEntry[];
+  nextSeq: number;
+  overflowCount: number;
+  compactions: number;
+}
+
+function addOperationToOutboxState(state: PendingOutboxState, operation: PersistOperation): PendingOutboxState {
+  let entries = state.entries;
+  let nextSeq = state.nextSeq;
+  let overflowCount = state.overflowCount;
+  let compactions = state.compactions;
   let op = operation;
 
   if (op.type === 'energy.insert') {
@@ -668,62 +688,111 @@ function appendPersistedOperation(operation: PersistOperation): void {
       seen.add(key);
       merged.push(clone(sample));
     };
-    for (const entry of outboxEntries) {
+    for (const entry of entries) {
       if (entry.operation.type === 'energy.insert') entry.operation.samples.forEach(add);
     }
     op.samples.forEach(add);
-    outboxEntries = outboxEntries.filter((entry) => entry.operation.type !== 'energy.insert');
+    entries = entries.filter((entry) => entry.operation.type !== 'energy.insert');
     op = { type: 'energy.insert', samples: merged };
   } else if (op.type === 'activity.clear') {
-    outboxEntries = outboxEntries.filter(
+    entries = entries.filter(
       (entry) => entry.operation.type !== 'activity.upsert' && entry.operation.type !== 'activity.clear',
     );
   } else if (op.type === 'history.clear') {
-    outboxEntries = outboxEntries.filter(
+    entries = entries.filter(
       (entry) => entry.operation.type !== 'history.insert' && entry.operation.type !== 'history.clear',
     );
   } else {
     const key = operationKey(op);
-    if (key) outboxEntries = outboxEntries.filter((entry) => operationKey(entry.operation) !== key);
+    if (key) entries = entries.filter((entry) => operationKey(entry.operation) !== key);
   }
 
   const maxOperations = readIntEnv('DB_OUTBOX_MAX_OPERATIONS', 1000, 1, 100000);
-  if (outboxEntries.length >= maxOperations) {
-    const compacted = compactPendingOperations([...outboxEntries.map((entry) => entry.operation), op]);
-    outboxEntries = [
+  if (entries.length >= maxOperations) {
+    const compacted = compactPendingOperations([...entries.map((entry) => entry.operation), op]);
+    entries = [
       {
         opId: randomUUID(),
-        seq: outboxNextSeq++,
+        seq: nextSeq++,
         createdAt: new Date().toISOString(),
         operation: compacted,
       },
     ];
-    outboxOverflowCount += 1;
+    overflowCount += 1;
+    compactions += 1;
+  } else {
+    entries = [
+      ...entries,
+      {
+        opId: randomUUID(),
+        seq: nextSeq++,
+        createdAt: new Date().toISOString(),
+        operation: op,
+      },
+    ];
+  }
+
+  return { entries, nextSeq, overflowCount, compactions };
+}
+
+function prepareOutboxOperations(operations: PersistOperation[]): PendingOutboxState {
+  ensureOutboxLoaded();
+  let state: PendingOutboxState = {
+    entries: outboxEntries,
+    nextSeq: outboxNextSeq,
+    overflowCount: outboxOverflowCount,
+    compactions: 0,
+  };
+  for (const operation of operations) {
+    state = addOperationToOutboxState(state, operation);
+  }
+  return state;
+}
+
+function appendPersistedOperations(operations: PersistOperation[]): void {
+  if (operations.length === 0) return;
+  const prepared = prepareOutboxOperations(operations);
+  const persisted = persistOutboxSync(prepared.entries, prepared.nextSeq);
+  if (!persisted && isProductionPersistenceStrict()) throw new DatabasePersistenceError();
+
+  // In non-production fallback mode, keep the in-memory queue available for a
+  // later database drain even if the outbox file itself could not be written.
+  outboxEntries = prepared.entries;
+  outboxNextSeq = prepared.nextSeq;
+  outboxOverflowCount = prepared.overflowCount;
+  if (prepared.compactions > 0) {
+    const maxOperations = readIntEnv('DB_OUTBOX_MAX_OPERATIONS', 1000, 1, 100000);
     console.warn(
       `Persistence: durable outbox reached its limit (${maxOperations}); compacted pending changes into one idempotent snapshot resync operation`,
     );
-    persistOutboxSync();
-    return;
   }
+}
 
-  outboxEntries.push({
-    opId: randomUUID(),
-    seq: outboxNextSeq++,
-    createdAt: new Date().toISOString(),
-    operation: op,
-  });
-  persistOutboxSync();
+export function getDatabasePoolConfig(): {
+  max: number;
+  idleTimeoutMillis: number;
+  connectionTimeoutMillis: number;
+} {
+  return {
+    max: readIntEnv('DATABASE_POOL_MAX', 5, 2, 20),
+    idleTimeoutMillis: readIntEnv('DATABASE_IDLE_TIMEOUT_MS', 30000, 1000, 600000),
+    connectionTimeoutMillis: readIntEnv('DATABASE_CONNECT_TIMEOUT_MS', 10000, 1000, 60000),
+  };
 }
 
 function createPool(): ConnectableQueryable {
   const connectionString = (process.env.DATABASE_URL || '').trim();
   const ssl = getDatabaseSslConfig(connectionString);
+  // Test-only fail-closed policy. Runs after TLS config validation and before
+  // any real PostgreSQL pool or network connection is created.
+  assertDatabaseHostAllowed(connectionString);
+  const { max, idleTimeoutMillis, connectionTimeoutMillis } = getDatabasePoolConfig();
 
   const created = new pg.Pool({
     connectionString,
-    max: readIntEnv('DATABASE_POOL_MAX', 5, 1, 20),
-    idleTimeoutMillis: readIntEnv('DATABASE_IDLE_TIMEOUT_MS', 30000, 1000, 600000),
-    connectionTimeoutMillis: readIntEnv('DATABASE_CONNECT_TIMEOUT_MS', 10000, 1000, 60000),
+    max,
+    idleTimeoutMillis,
+    connectionTimeoutMillis,
     ssl,
     allowExitOnIdle: true,
   });
@@ -754,7 +823,9 @@ function handleDrainFailure(error: unknown): void {
   connected = false;
   store = null;
   console.warn(
-    'Persistence: PostgreSQL write failed; active storage switched to JSON fallback and the failed outbox operation is kept',
+    isProductionPersistenceStrict()
+      ? 'Persistence: PostgreSQL write failed; production writes are disabled until reconnect and the failed outbox operation is kept'
+      : 'Persistence: PostgreSQL write failed; active storage switched to JSON fallback and the failed outbox operation is kept',
     lastSyncError,
   );
   scheduleRetry(retryOptions);
@@ -772,7 +843,7 @@ async function drainOutbox(activeStore: PostgresStore): Promise<boolean> {
       return false;
     }
     outboxEntries.shift();
-    persistOutboxSync();
+    persistOutboxSync(outboxEntries, outboxNextSeq);
     outboxLastSyncAt = new Date().toISOString();
     lastSyncError = null;
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -873,7 +944,12 @@ async function attemptConnection(options: InitDatabaseOptions): Promise<InitData
     connected = false;
     store = null;
     lastSyncError = sanitizeDbError(error);
-    console.warn('Persistence: PostgreSQL unavailable; using JSON fallback', lastSyncError);
+    console.warn(
+      isProductionPersistenceStrict()
+        ? 'Persistence: PostgreSQL unavailable; production writes are disabled until reconnect (JSON fallback is read-only)'
+        : 'Persistence: PostgreSQL unavailable; using JSON fallback',
+      lastSyncError,
+    );
     logActiveStorage();
     scheduleRetry(options);
     return { mode: 'json', connected: false };
@@ -986,11 +1062,19 @@ export async function retryDatabaseConnection(
 }
 
 // Persist one mutation. The operation is written to the durable outbox before
-// this function returns. The in-memory store and JSON fallback update
-// immediately; PostgreSQL is updated asynchronously by the outbox drain.
+// this function returns. Callers must only update their in-memory state after
+// this function succeeds. Production rejects writes while PostgreSQL is
+// disconnected; non-production keeps the JSON fallback behavior.
 export function queuePersist(operation: PersistOperation): void {
-  if (!isPostgresConfigured()) return;
-  appendPersistedOperation(operation);
+  queuePersistBatch([operation]);
+}
+
+export function queuePersistBatch(operations: PersistOperation[]): void {
+  if (!isPostgresConfigured() || operations.length === 0) return;
+  if (isProductionPersistenceStrict() && !isDatabaseConnected()) {
+    throw new DatabasePersistenceError();
+  }
+  appendPersistedOperations(operations);
   scheduleDrain();
 }
 

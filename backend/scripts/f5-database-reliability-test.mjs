@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { newDb } from 'pg-mem';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv, enableTestIsolation } from './test-isolation.mjs';
 import { PostgresStore, normalizeActivityRecord, normalizeAutomation, normalizeHistoryEntry, normalizeOverride, normalizeSchedule, normalizeEnergySample, normalizeTimer } from '../postgresStore.ts';
 import { runRetentionOnce, getRetentionConfig } from '../retention.ts';
 
@@ -20,6 +21,8 @@ const backendDir = path.resolve(here, '..');
 const migrationsDir = path.join(backendDir, 'migrations');
 const require = createRequire(path.join(backendDir, 'package.json'));
 const jwt = require('jsonwebtoken');
+
+enableTestIsolation();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let passes = 0;
@@ -374,7 +377,7 @@ async function testRestartOutageOutbox() {
     const child = spawn(process.execPath, ['--import', 'tsx', 'scripts/f5-outbox-child.mjs', scenarioPath], {
       cwd: backendDir,
       env: {
-        ...process.env,
+        ...createIsolatedEnv(),
         DATA_DIR: dataDir,
         DATABASE_URL: 'postgres://child:childsecret@127.0.0.1:1/childdb',
         STORAGE_BACKEND: '',
@@ -652,7 +655,7 @@ async function testReadinessRoutes() {
     const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
       cwd: backendDir,
       env: {
-        ...process.env,
+        ...createIsolatedEnv(),
         NODE_ENV: 'test',
         PORT: String(port),
         DATA_DIR: dataDir,
@@ -735,6 +738,16 @@ async function testReadinessRoutes() {
         'readiness /ready reports degraded storage while JSON fallback stays usable',
         ready.status === 200 &&
           ready.body?.status === 'degraded' &&
+          ready.body?.ready === true &&
+          Array.isArray(ready.body?.issues) &&
+          ready.body.issues.length === 0 &&
+          ready.body?.securityStore?.configured === true &&
+          ready.body?.securityStore?.required === true &&
+          ready.body?.securityStore?.ready === true &&
+          ready.body?.tailscale?.managed === false &&
+          ready.body?.tailscale?.required === false &&
+          ready.body?.homeAssistant?.configured === false &&
+          ready.body?.homeAssistant?.required === false &&
           storage.configured === true &&
           storage.connected === false &&
           storage.mode === 'json' &&
@@ -786,7 +799,7 @@ async function testReadinessRoutes() {
     await stopBackend(degraded);
 
     // No database configured: readiness is ready and storage is plain JSON.
-    const plain = await startBackend({ DATABASE_URL: '', STORAGE_BACKEND: 'json' });
+    const plain = await startBackend({ DATABASE_URL: undefined, STORAGE_BACKEND: 'json' });
     check('backend starts in JSON-only mode', plain.healthy, plain.logs().slice(-400));
     if (plain.healthy) {
       const health = await api(plain, '/health', { token: null });
@@ -796,6 +809,13 @@ async function testReadinessRoutes() {
         health.status === 200 &&
           ready.status === 200 &&
           ready.body?.status === 'ready' &&
+          ready.body?.ready === true &&
+          Array.isArray(ready.body?.issues) &&
+          ready.body.issues.length === 0 &&
+          ready.body?.securityStore?.configured === true &&
+          ready.body?.securityStore?.ready === true &&
+          ready.body?.tailscale?.managed === false &&
+          ready.body?.homeAssistant?.configured === false &&
           ready.body?.storage?.configured === false &&
           ready.body?.storage?.connected === false &&
           ready.body?.storage?.activeBackend === 'json' &&

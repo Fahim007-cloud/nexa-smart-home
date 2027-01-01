@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv } from './test-isolation.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -316,7 +317,7 @@ async function startBackend(envOverrides = {}, options = {}) {
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: backendDir,
     env: {
-      ...process.env,
+      ...createIsolatedEnv(),
       NODE_ENV: 'test',
       PORT: String(port),
       DATA_DIR: dataDir,

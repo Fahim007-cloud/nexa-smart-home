@@ -65,9 +65,9 @@ export function listEnergySamples(): EnergySample[] {
 
 export function addEnergySamples(newSamples: EnergySample[]): void {
   if (newSamples.length === 0) return;
-  samples.push(...newSamples);
-  if (samples.length > MAX_SAMPLES) samples = samples.slice(-MAX_SAMPLES);
+  const nextSamples = [...samples, ...newSamples].slice(-MAX_SAMPLES);
   queuePersist({ type: 'energy.insert', samples: clone(newSamples) });
+  samples = nextSamples;
   scheduleSave();
 }
 

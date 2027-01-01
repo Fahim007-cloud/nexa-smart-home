@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { createRequire } from 'node:module';
+import { createIsolatedEnv } from './test-isolation.mjs';
 
 const require = createRequire(import.meta.url);
 const ioredisModule = require('ioredis');
@@ -50,6 +51,7 @@ export async function ensureTestRedis() {
     url = `redis://127.0.0.1:${port}`;
     child = spawn(bin, ['--port', String(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'], {
       stdio: 'ignore',
+      env: createIsolatedEnv(),
     });
     let spawnError = null;
     child.on('error', (error) => {

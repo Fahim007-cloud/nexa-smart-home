@@ -95,32 +95,30 @@ export function addActivity(input: Omit<ActivityRecord, 'id' | 'timestamp'>): Ac
   if (lastTime !== undefined && now - lastTime < DEDUPE_WINDOW_MS) {
     return null;
   }
-  recentKeys.set(dedupeKey, now);
-
-  if (recentKeys.size > 500) {
-    for (const [key, time] of recentKeys) {
-      if (now - time > 60_000) recentKeys.delete(key);
-    }
-  }
 
   const record: ActivityRecord = {
     id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     timestamp: new Date(now).toISOString(),
     ...input,
   };
-
-  records.unshift(record);
-  if (records.length > MAX_RECORDS) records.length = MAX_RECORDS;
+  const nextRecords = [record, ...records].slice(0, MAX_RECORDS);
 
   queuePersist({ type: 'activity.upsert', record: clone(record) });
+  recentKeys.set(dedupeKey, now);
+  if (recentKeys.size > 500) {
+    for (const [key, time] of recentKeys) {
+      if (now - time > 60_000) recentKeys.delete(key);
+    }
+  }
+  records = nextRecords;
   scheduleSave();
   return record;
 }
 
 export async function clearActivities(): Promise<void> {
+  queuePersist({ type: 'activity.clear' });
   records = [];
   recentKeys.clear();
-  queuePersist({ type: 'activity.clear' });
   await flushNow();
 }
 

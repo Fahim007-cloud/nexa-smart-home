@@ -77,18 +77,17 @@ export function findTimer(id: string): LightTimer | undefined {
 
 export function upsertTimer(input: LightTimer): LightTimer {
   const index = timers.findIndex((timer) => timer.id === input.id);
-  if (index >= 0) {
-    timers[index] = input;
-  } else {
-    timers.push(input);
-  }
-  if (timers.length > MAX_TIMERS) timers = timers.slice(-MAX_TIMERS);
-  const sortOrder = timers.findIndex((timer) => timer.id === input.id);
+  const nextTimers = index >= 0
+    ? timers.map((timer, i) => (i === index ? input : timer))
+    : [...timers, input];
+  const boundedTimers = nextTimers.length > MAX_TIMERS ? nextTimers.slice(-MAX_TIMERS) : nextTimers;
+  const sortOrder = boundedTimers.findIndex((timer) => timer.id === input.id);
   queuePersist({
     type: 'timer.upsert',
     timer: clone(input),
-    sortOrder: sortOrder < 0 ? timers.length : sortOrder,
+    sortOrder: sortOrder < 0 ? boundedTimers.length : sortOrder,
   });
+  timers = boundedTimers;
   scheduleSave();
   return input;
 }
@@ -96,10 +95,11 @@ export function upsertTimer(input: LightTimer): LightTimer {
 export function removeTimer(id: string): LightTimer | null {
   const index = timers.findIndex((timer) => timer.id === id);
   if (index < 0) return null;
-  const [removed] = timers.splice(index, 1);
+  const removed = timers[index] ?? null;
   queuePersist({ type: 'timer.delete', id });
+  timers = timers.filter((_, i) => i !== index);
   scheduleSave();
-  return removed ?? null;
+  return removed;
 }
 
 function scheduleSave(): void {

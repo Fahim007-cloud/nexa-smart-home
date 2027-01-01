@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import dotenv from 'dotenv';
 import cors from 'cors';
 import helmet from 'helmet';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -22,7 +21,16 @@ import {
   upsertTimer,
   type LightTimer,
 } from './timerStore.js';
-import { getDatabaseDiagnostics, initDatabase } from './database.js';
+import { getDatabaseDiagnostics, initDatabase, isDatabasePersistenceError } from './database.js';
+import { loadEnvironment } from './testIsolation.js';
+import {
+  deriveHaWebSocketUrl,
+  normalizeHaBaseUrl,
+  normalizeHaWebSocketUrl,
+  validateProductionConfig,
+} from './productionConfig.js';
+import { evaluateReadiness } from './readiness.js';
+import { getTailscaleDiagnostics } from './tailscaleReadiness.js';
 import { getRetentionConfig, startRetentionScheduler } from './retention.js';
 import {
   buildHaInventory,
@@ -54,7 +62,7 @@ import {
   getPublicAiSettings,
   type ChatMessage,
 } from './aiService.js';
-import { initRedis, isSecurityStoreError } from './redis.js';
+import { getSecurityStoreDiagnostics, initRedis, isSecurityStoreError } from './redis.js';
 import {
   consumeWsTicketDetailed,
   issueWsTicket,
@@ -157,6 +165,7 @@ import {
   removeAutomation,
   removeOverride,
   removeSchedule,
+  restoreOverride,
   upsertAutomation,
   upsertSchedule,
   type Automation,
@@ -165,11 +174,14 @@ import {
   type ConditionType,
   type HistoryEntry,
   type HistoryEvent,
+  type ManualOverride,
   type Schedule,
   type TriggerType,
 } from './automationStore.js';
 
-dotenv.config();
+// Automated tests set NEXA_TEST_ISOLATION=1. In that mode, do not load
+// backend/.env and ignore inherited non-loopback DATABASE_URL values.
+loadEnvironment();
 
 // Browser origins allowed to call this API. Set CORS_ORIGINS as a comma-separated
 // list (for example https://my-app.web.app,https://my-app.firebaseapp.com).
@@ -184,6 +196,16 @@ const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
 if (IS_PRODUCTION && CORS_ORIGINS.length === 0) {
   console.error('CORS_ORIGINS must be explicitly configured in production. Refusing to start.');
   process.exit(1);
+}
+if (IS_PRODUCTION) {
+  const configIssues = validateProductionConfig(process.env);
+  if (configIssues.length > 0) {
+    console.error('Production configuration is invalid. Refusing to start:');
+    for (const issue of configIssues) {
+      console.error(`  - ${issue.variable} [${issue.code}]: ${issue.message}`);
+    }
+    process.exit(1);
+  }
 }
 const allowedOrigins = new Set(
   CORS_ORIGINS.length > 0 ? CORS_ORIGINS : IS_PRODUCTION ? [] : DEFAULT_DEV_ORIGINS,
@@ -1194,9 +1216,19 @@ app.get('/api/security/audit/alerts/summary', requireAdmin, auditApiRateLimiter,
 });
 
 // Home Assistant configuration
-const HA_BASE_URL = process.env.HA_BASE_URL || 'http://localhost:8123';
+const DEFAULT_HA_BASE_URL = 'http://localhost:8123';
+const HA_BASE_URL = normalizeHaBaseUrl(process.env.HA_BASE_URL || DEFAULT_HA_BASE_URL) || DEFAULT_HA_BASE_URL;
 const HA_ACCESS_TOKEN = process.env.HA_ACCESS_TOKEN || '';
-const WS_BASE_URL = process.env.WS_BASE_URL || HA_BASE_URL.replace('http://', 'ws://').replace('https://', 'wss://');
+const WS_BASE_URL =
+  normalizeHaWebSocketUrl(process.env.WS_BASE_URL || '', HA_BASE_URL) ||
+  deriveHaWebSocketUrl(DEFAULT_HA_BASE_URL) ||
+  'ws://localhost:8123/api/websocket';
+
+// Build a Home Assistant REST URL from the normalized base URL without
+// introducing double slashes.
+function haRestUrl(path: string): string {
+  return `${HA_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
 
 // Optional SOCKS5 proxy for Home Assistant traffic only (Tailscale userspace proxy).
 // When SOCKS_PROXY_URL is empty, Home Assistant is reached directly (local development).
@@ -1214,7 +1246,7 @@ async function fetchFromHA(path: string, options: NodeFetchRequestInit = {}): Pr
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetchHA(`${HA_BASE_URL}${path}`, {
+    const response = await fetchHA(haRestUrl(path), {
       ...options,
       headers: {
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
@@ -1254,7 +1286,7 @@ async function callHaService(
   const timeoutId = setTimeout(() => controller.abort(), 10000);
 
   try {
-    const response = await fetchHA(`${HA_BASE_URL}/api/services/${domain}/${service}`, {
+    const response = await fetchHA(haRestUrl(`/api/services/${domain}/${service}`), {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
@@ -1403,8 +1435,21 @@ function assertSceneEntityPermitted(entityId: unknown, context: string): asserts
 // Log the full error server-side and return a generic message to the client so
 // internal URLs, upstream bodies, and configuration details never leak.
 function sendServerError(res: Response, context: string, error: unknown): void {
+  if (isDatabasePersistenceError(error)) {
+    console.error(`${context}: ${error.code}`);
+    res.status(503).json({ success: false, error: 'Persistent storage is unavailable' });
+    return;
+  }
   console.error(`${context}:`, error);
   res.status(500).json({ success: false, error: 'Unable to complete the request' });
+}
+
+function logBackgroundError(context: string, error: unknown): void {
+  if (isDatabasePersistenceError(error)) {
+    console.error(`${context}: ${error.code}`);
+    return;
+  }
+  console.error(`${context}:`, error);
 }
 
 function logAiError(context: string, error: unknown): void {
@@ -2019,7 +2064,7 @@ async function checkHaRest(force = false): Promise<void> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
     try {
-      const response = await fetchHA(`${HA_BASE_URL}/api/`, {
+      const response = await fetchHA(haRestUrl('/api/'), {
         headers: { Authorization: `Bearer ${HA_ACCESS_TOKEN}` },
         ...(haProxyAgent ? { agent: haProxyAgent } : {}),
         signal: controller.signal,
@@ -2054,9 +2099,7 @@ function setHaWsStatus(status: HaWsStatus, error = ''): void {
 }
 
 function buildHaWsUrl(): string {
-  const base = (process.env.WS_BASE_URL || WS_BASE_URL).replace(/\/+$/, '');
-  if (base.endsWith('/api/websocket')) return base;
-  return `${base}/api/websocket`;
+  return WS_BASE_URL;
 }
 
 function scheduleHaReconnect(): void {
@@ -2148,6 +2191,7 @@ function connectToHaWebSocket(): void {
         );
       }
       startHaPing(socket);
+      void recoverPendingTimerTriggers();
       void refreshRegistryCache(true).then((snapshot) => {
         if (snapshot && hasRegistryData(snapshot)) {
           broadcast({ type: 'inventory_updated' });
@@ -2241,7 +2285,7 @@ function handleStateChanged(payload: any): void {
   const wasUnavailable = oldStateStr === 'unavailable' || oldStateStr === 'unknown';
 
   if (unavailable && !wasUnavailable) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
+    evaluateAutomationTriggersInBackground(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     recordActivityEvent({
       type: 'device_unavailable',
       entityId: entity_id,
@@ -2254,7 +2298,7 @@ function handleStateChanged(payload: any): void {
   }
 
   if (!unavailable && wasUnavailable) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
+    evaluateAutomationTriggersInBackground(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     recordActivityEvent({
       type: 'device_available',
       entityId: entity_id,
@@ -2266,7 +2310,7 @@ function handleStateChanged(payload: any): void {
   }
 
   if (entityType === 'binary_sensor' && isMotionEntity(entity_id, attributes)) {
-    void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
+    evaluateAutomationTriggersInBackground(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
     if (newStateStr === 'on') {
       recordActivityEvent({
         type: 'motion_detected',
@@ -2321,16 +2365,21 @@ function handleStateChanged(payload: any): void {
         description: `${friendlyName} turned ${newStateStr === 'on' ? 'ON' : 'OFF'}`,
       });
 
-      void evaluateAutomationTriggers(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
+      evaluateAutomationTriggersInBackground(entity_id, newStateStr, oldStateStr, friendlyName, attributes);
       checkLightTimers(entity_id, newStateStr);
     }
   }
 }
 
 function recordActivityEvent(event: Omit<ActivityRecord, 'id' | 'timestamp'>): void {
-  const record = addActivity(event);
-  if (!record) return;
-  broadcast({ type: 'activity_event', event: record });
+  try {
+    const record = addActivity(event);
+    if (!record) return;
+    broadcast({ type: 'activity_event', event: record });
+  } catch (error) {
+    if (!isDatabasePersistenceError(error)) throw error;
+    logBackgroundError('Activity event was not persisted', error);
+  }
 }
 
 // ===== Phase 4 automation engine =====
@@ -2455,6 +2504,18 @@ async function evaluateAutomationTriggers(
   }
 }
 
+function evaluateAutomationTriggersInBackground(
+  entityId: string,
+  newState: string,
+  oldState: string,
+  entityName: string,
+  attributes: Record<string, any>,
+): void {
+  void evaluateAutomationTriggers(entityId, newState, oldState, entityName, attributes).catch((error) => {
+    logBackgroundError('Automation trigger evaluation failed', error);
+  });
+}
+
 async function runAutomation(
   rule: Automation,
   options: { manual?: boolean; triggerLabel?: string; req?: Request; actorType?: AuditActorType } = {},
@@ -2517,11 +2578,14 @@ async function runAutomation(
 
   const failure = await evaluateConditions(rule.conditions);
   if (failure) {
-    rule.lastExecuted = new Date().toISOString();
-    rule.lastResult = 'skipped';
-    upsertAutomation(rule);
-    broadcast({ type: 'automation_updated', automation: automationPayload(rule) });
-    logAutomationEvent(rule.id, rule.name, 'conditions_failed', 'skipped', `Conditions failed: ${failure}`);
+    const skippedRule: Automation = {
+      ...rule,
+      lastExecuted: new Date().toISOString(),
+      lastResult: 'skipped',
+    };
+    upsertAutomation(skippedRule);
+    broadcast({ type: 'automation_updated', automation: automationPayload(skippedRule) });
+    logAutomationEvent(skippedRule.id, skippedRule.name, 'conditions_failed', 'skipped', `Conditions failed: ${failure}`);
     return 'skipped';
   }
   logAutomationEvent(rule.id, rule.name, 'conditions_passed', 'success', 'All conditions passed');
@@ -2550,19 +2614,22 @@ async function runAutomation(
   }
 
   const finalResult = failedActions > 0 ? 'failed' : 'success';
-  rule.lastExecuted = new Date().toISOString();
-  rule.lastResult = finalResult;
+  const completedRule: Automation = {
+    ...rule,
+    lastExecuted: new Date().toISOString(),
+    lastResult: finalResult,
+  };
   const runs = (executionTimes.get(rule.id) || []).filter((time) => Date.now() - time < 60_000);
   runs.push(Date.now());
+  upsertAutomation(completedRule);
   executionTimes.set(rule.id, runs);
-  upsertAutomation(rule);
 
-  broadcast({ type: 'automation_updated', automation: automationPayload(rule) });
+  broadcast({ type: 'automation_updated', automation: automationPayload(completedRule) });
   broadcast({
     type: 'automation_triggered',
-    automationId: rule.id,
-    automationName: rule.name,
-    timestamp: rule.lastExecuted,
+    automationId: completedRule.id,
+    automationName: completedRule.name,
+    timestamp: completedRule.lastExecuted,
   });
 
   await recordAuditEvent({
@@ -2870,9 +2937,9 @@ async function schedulerTick(): Promise<void> {
     if (rule.trigger.type === 'time' && rule.trigger.time === time) {
       const key = `${dateKey}|${time}`;
       if (rule.lastTimeKey === key) continue;
-      rule.lastTimeKey = key;
-      upsertAutomation(rule);
-      await runAutomation(rule, { triggerLabel: `Time trigger ${time}`, actorType: 'scheduler' });
+      const triggeredRule: Automation = { ...rule, lastTimeKey: key };
+      upsertAutomation(triggeredRule);
+      await runAutomation(triggeredRule, { triggerLabel: `Time trigger ${time}`, actorType: 'scheduler' });
       continue;
     }
 
@@ -2885,9 +2952,9 @@ async function schedulerTick(): Promise<void> {
       const eventTime = iso ? new Date(iso).getTime() : Number.NaN;
       if (!Number.isFinite(eventTime)) continue;
       if (Math.abs(now.getTime() - eventTime) <= 90_000) {
-        rule.lastTimeKey = key;
-        upsertAutomation(rule);
-        await runAutomation(rule, { triggerLabel: rule.trigger.type, actorType: 'scheduler' });
+        const triggeredRule: Automation = { ...rule, lastTimeKey: key };
+        upsertAutomation(triggeredRule);
+        await runAutomation(triggeredRule, { triggerLabel: triggeredRule.trigger.type, actorType: 'scheduler' });
       }
       continue;
     }
@@ -2897,11 +2964,14 @@ async function schedulerTick(): Promise<void> {
     if (!schedule.enabled || schedule.time !== time || !schedule.days.includes(day)) continue;
     const key = `${dateKey}|${time}`;
     if (schedule.lastRunKey === key) continue;
-    schedule.lastRunKey = key;
-    schedule.lastRunAt = now.toISOString();
-    upsertSchedule(schedule);
+    const triggeredSchedule: Schedule = {
+      ...schedule,
+      lastRunKey: key,
+      lastRunAt: now.toISOString(),
+    };
+    upsertSchedule(triggeredSchedule);
     broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
-    await runSchedule(schedule);
+    await runSchedule(triggeredSchedule);
   }
 
   const remainingOverrides = await pruneOverridesWithAudit();
@@ -2911,7 +2981,7 @@ async function schedulerTick(): Promise<void> {
 function startScheduler(): void {
   if (schedulerTimer) return;
   schedulerTimer = setInterval(() => {
-    schedulerTick().catch((error) => console.error('Scheduler error:', error));
+    schedulerTick().catch((error) => logBackgroundError('Scheduler error', error));
   }, 15_000);
   console.log('Automation scheduler started (15 s cycle, server timezone)');
 }
@@ -2961,9 +3031,56 @@ async function executeLightTimer(timer: LightTimer): Promise<void> {
     return;
   }
 
+  // Persist the timer trigger before calling Home Assistant. In strict
+  // production mode a storage failure must not leave the light changed.
+  const previousTimer: LightTimer = { ...timer };
+  const triggeredTimer: LightTimer = { ...timer, triggeredAt: new Date().toISOString() };
+  try {
+    upsertTimer(triggeredTimer);
+  } catch (error) {
+    logBackgroundError('Automatic timer update was not persisted', error);
+    await recordAuditEvent({
+      eventType: 'timer.execution.failure',
+      action: 'timer.execute',
+      result: 'FAILURE',
+      actorType: 'scheduler',
+      resourceId: entityId,
+      metadata: {
+        timerId: timer.id,
+        reason: isDatabasePersistenceError(error) ? 'persistence_unavailable' : 'timer_persistence_failed',
+      },
+    });
+    return;
+  }
+
+  let timerRollbackFailed = false;
   try {
     await callHaService('light', 'turn_off', entityId);
   } catch (error) {
+    if (findTimer(timer.id) === triggeredTimer) {
+      try {
+        upsertTimer(previousTimer);
+      } catch (rollbackError) {
+        timerRollbackFailed = true;
+        logBackgroundError('Automatic timer rollback failed after Home Assistant error', rollbackError);
+        const rollbackReason = isDatabasePersistenceError(rollbackError)
+          ? 'persistence_unavailable'
+          : 'rollback_failed';
+        try {
+          await recordAuditEvent({
+            eventType: 'timer.rollback.failure',
+            action: 'timer.rollback',
+            result: 'FAILURE',
+            actorType: 'scheduler',
+            resourceId: entityId,
+            reasonCode: rollbackReason,
+            metadata: { timerId: timer.id, reason: rollbackReason },
+          });
+        } catch (auditError) {
+          logBackgroundError('Timer rollback failure audit could not be recorded', auditError);
+        }
+      }
+    }
     console.error('Error auto-turning off light:', error);
     await recordAuditEvent({
       eventType: 'timer.execution.failure',
@@ -2971,13 +3088,26 @@ async function executeLightTimer(timer: LightTimer): Promise<void> {
       result: 'FAILURE',
       actorType: 'scheduler',
       resourceId: entityId,
-      metadata: { timerId: timer.id, reason: 'home_assistant_request_failed' },
+      metadata: {
+        timerId: timer.id,
+        reason: 'home_assistant_request_failed',
+        ...(timerRollbackFailed ? { rollbackFailed: true } : {}),
+      },
     });
     return;
   }
 
-  timer.triggeredAt = new Date().toISOString();
-  upsertTimer(timer);
+  // The pre-action triggeredAt is an in-flight marker. Clear it after success
+  // so a later restart cannot mistake a completed trigger for an interrupted one.
+  const completedTimer: LightTimer = { ...triggeredTimer };
+  delete completedTimer.triggeredAt;
+  if (findTimer(timer.id) === triggeredTimer) {
+    try {
+      upsertTimer(completedTimer);
+    } catch (error) {
+      logBackgroundError('Timer completion marker was not persisted after Home Assistant success', error);
+    }
+  }
 
   recordActivityEvent({
     type: 'light_off',
@@ -3006,6 +3136,124 @@ async function executeLightTimer(timer: LightTimer): Promise<void> {
   });
 }
 
+const recoveringTimerTriggers = new Set<string>();
+let timerRecoveryInProgress = false;
+let timerRecoveryRetryTimer: NodeJS.Timeout | null = null;
+
+function scheduleTimerRecoveryRetry(): void {
+  if (timerRecoveryRetryTimer) return;
+  timerRecoveryRetryTimer = setTimeout(() => {
+    timerRecoveryRetryTimer = null;
+    void recoverPendingTimerTriggers();
+  }, 15_000);
+  timerRecoveryRetryTimer.unref();
+}
+
+// Recover timers that were persisted with triggeredAt before a crash. A persisted
+// marker is only left behind when execution was interrupted or its completion
+// update could not be written. Check Home Assistant state before retrying so an
+// already-completed auto-off is not repeated, then clear the marker.
+async function recoverPendingTimerTriggers(): Promise<void> {
+  if (!HA_ACCESS_TOKEN || timerRecoveryInProgress) return;
+  timerRecoveryInProgress = true;
+  let retryNeeded = false;
+  try {
+  const pending = listTimers().filter((timer) => timer.isEnabled && Boolean(timer.triggeredAt));
+  if (pending.length === 0) return;
+
+  for (const pendingTimer of pending) {
+    if (recoveringTimerTriggers.has(pendingTimer.id)) continue;
+    const currentTimer = findTimer(pendingTimer.id);
+    if (!currentTimer || currentTimer !== pendingTimer || !currentTimer.isEnabled || !currentTimer.triggeredAt) {
+      continue;
+    }
+    const policyFailure = lightEntityPolicyFailure(currentTimer.lightId);
+    if (policyFailure) {
+      console.warn(`Blocked timer recovery (${currentTimer.id}): ${policyFailure}`);
+      continue;
+    }
+
+    recoveringTimerTriggers.add(currentTimer.id);
+    try {
+      let stateData: any;
+      try {
+        stateData = await fetchFromHA(`/api/states/${currentTimer.lightId}`);
+      } catch (error) {
+        retryNeeded = true;
+        logBackgroundError('Timer recovery could not read Home Assistant state', error);
+        try {
+          await recordAuditEvent({
+            eventType: 'timer.execution.failure',
+            action: 'timer.execute',
+            result: 'FAILURE',
+            actorType: 'scheduler',
+            resourceId: currentTimer.lightId,
+            metadata: {
+              timerId: currentTimer.id,
+              reason: 'recovery_state_unavailable',
+              stage: 'recovery',
+            },
+          });
+        } catch (auditError) {
+          logBackgroundError('Timer recovery failure audit could not be recorded', auditError);
+        }
+        continue;
+      }
+
+      const latestTimer = findTimer(currentTimer.id);
+      if (!latestTimer || latestTimer !== currentTimer) continue;
+      const state = String(stateData?.state ?? '');
+      if (state === 'on') {
+        console.log(`Timer recovery retrying interrupted auto-off for ${currentTimer.id}`);
+        await executeLightTimer(currentTimer);
+      } else if (state === 'off') {
+        const recoveredTimer: LightTimer = { ...currentTimer };
+        delete recoveredTimer.triggeredAt;
+        if (findTimer(currentTimer.id) === currentTimer) {
+          try {
+            upsertTimer(recoveredTimer);
+            console.log(`Timer recovery cleared interrupted trigger marker for ${currentTimer.id}`);
+          } catch (error) {
+            retryNeeded = true;
+            logBackgroundError('Timer recovery marker update was not persisted', error);
+          }
+        }
+      } else {
+        retryNeeded = true;
+        console.error(`Timer recovery could not confirm Home Assistant state for ${currentTimer.id}`);
+        try {
+          await recordAuditEvent({
+            eventType: 'timer.execution.failure',
+            action: 'timer.execute',
+            result: 'FAILURE',
+            actorType: 'scheduler',
+            resourceId: currentTimer.lightId,
+            metadata: {
+              timerId: currentTimer.id,
+              reason: 'recovery_state_unverified',
+              stage: 'recovery',
+              currentState: state || 'empty',
+            },
+          });
+        } catch (auditError) {
+          logBackgroundError('Timer recovery failure audit could not be recorded', auditError);
+        }
+      }
+      if (findTimer(currentTimer.id)?.triggeredAt) retryNeeded = true;
+    } catch (error) {
+      retryNeeded = true;
+      logBackgroundError('Timer recovery failed', error);
+    } finally {
+      recoveringTimerTriggers.delete(currentTimer.id);
+    }
+  }
+
+  } finally {
+    timerRecoveryInProgress = false;
+  }
+  if (retryNeeded) scheduleTimerRecoveryRetry();
+}
+
 function armLightTimer(timer: LightTimer): void {
   if (!timer.isEnabled) return;
   // A timer can only have one active timeout at a time. Repeated light-on
@@ -3016,7 +3264,7 @@ function armLightTimer(timer: LightTimer): void {
     if (handle && activeLightTimerTimeouts.get(timer.id) === handle) {
       activeLightTimerTimeouts.delete(timer.id);
     }
-    void executeLightTimer(timer);
+    void executeLightTimer(timer).catch((error) => logBackgroundError('Automatic timer execution failed', error));
   }, timer.delayMinutes * 60 * 1000);
   handle.unref();
   activeLightTimerTimeouts.set(timer.id, handle);
@@ -3057,23 +3305,44 @@ app.get('/health', (_req: Request, res: Response) => {
   });
 });
 
-// Readiness and storage diagnostics. /health is liveness only and stays 200.
-// /ready stays usable in JSON fallback mode and reports database state
-// separately, without connection strings, passwords or SQL details.
-app.get('/ready', (_req: Request, res: Response) => {
+// Readiness and dependency diagnostics. /health is liveness only and stays 200.
+// /ready returns 200 only when every required dependency is ready, otherwise
+// 503. It never exposes connection strings, credentials, hosts or raw errors.
+app.get('/ready', async (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const db = getDatabaseDiagnostics();
-  res.json({
-    status: db.configured && !db.connected ? 'degraded' : 'ready',
+  const haConfigured = Boolean(HA_BASE_URL && HA_ACCESS_TOKEN);
+  if (haConfigured) await checkHaRest();
+  const snapshot = evaluateReadiness({
+    production: IS_PRODUCTION,
+    storage: db,
+    securityStore: getSecurityStoreDiagnostics(),
+    tailscale: getTailscaleDiagnostics(),
+    homeAssistant: {
+      configured: haConfigured,
+      rest: restStatus,
+      ws: haWsStatus,
+      proxyConfigured: Boolean(SOCKS_PROXY_URL),
+    },
+  });
+  res.status(snapshot.ready ? 200 : 503).json({
+    status: snapshot.status,
+    ready: snapshot.ready,
     timestamp: new Date().toISOString(),
+    issues: snapshot.issues,
     storage: {
       configured: db.configured,
       connected: db.connected,
+      strictMode: db.strictMode,
+      writesAvailable: db.writesAvailable,
       mode: db.mode,
       activeBackend: db.activeBackend,
       fallbackActive: db.fallbackActive,
       outboxPending: db.outboxPending,
     },
+    securityStore: snapshot.securityStore,
+    tailscale: snapshot.tailscale,
+    homeAssistant: snapshot.homeAssistant,
   });
 });
 
@@ -3370,6 +3639,7 @@ app.get('/api/ha/batteries/:entityId/history', requireHaConfig, async (req: Requ
 // Toggle a light via HA API
 app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimiter, async (req: Request, res: Response) => {
   const rawEntityId = typeof req.params.entity_id === 'string' ? req.params.entity_id : '';
+  let overrideRollbackFailed = false;
   try {
     const paramsParsed = parseWith(lightEntityParamsSchema, req.params);
     if (!paramsParsed.ok) {
@@ -3418,40 +3688,91 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
     }
     const newState = currentState === 'on' ? 'off' : 'on';
 
-    // Call HA service to toggle
-    await callHaService('light', newState === 'on' ? 'turn_on' : 'turn_off', entity_id);
-
     // Manual control from the UI creates a temporary override for automations
-    // that would change the same light. The automations stay enabled.
+    // that would change the same light. Persist it before changing the physical
+    // device so a strict persistence failure cannot leave the light changed.
+    // The automations stay enabled.
     const affectedAutomations = getAutomations().filter(
       (rule) => rule.enabled && rule.actions.some((action) => action.entityId === entity_id),
     );
+    let previousOverride: ManualOverride | null = null;
+    let createdOverride: ManualOverride | null = null;
+    let affectedAutomationCount = 0;
     if (affectedAutomations.length > 0) {
+      affectedAutomationCount = affectedAutomations.length;
       const existingOverride = getOverrides().find((override) => override.entityId === entity_id);
-      const override = addOverride({
+      previousOverride = existingOverride
+        ? { ...existingOverride, automationIds: [...existingOverride.automationIds] }
+        : null;
+      createdOverride = addOverride({
         entityId: entity_id,
         entityName: stateData.attributes?.friendly_name || entity_id,
         automationIds: affectedAutomations.map((rule) => rule.id),
         minutes: OVERRIDE_MINUTES,
       });
+    }
+
+    // Call HA service to toggle
+    try {
+      await callHaService('light', newState === 'on' ? 'turn_on' : 'turn_off', entity_id);
+    } catch (error) {
+      if (createdOverride) {
+        const currentOverride = getOverrides().find((override) => override.entityId === entity_id);
+        // Only roll back when this request's override is still active, so a
+        // concurrent update is never overwritten.
+        if (currentOverride === createdOverride) {
+          try {
+            if (previousOverride) {
+              restoreOverride(previousOverride);
+            } else {
+              removeOverride(createdOverride.id);
+            }
+            broadcast({ type: 'automation_overrides', overrides: getOverrides() });
+          } catch (rollbackError) {
+            overrideRollbackFailed = true;
+            logBackgroundError('Manual override rollback failed after Home Assistant error', rollbackError);
+            const rollbackReason = isDatabasePersistenceError(rollbackError)
+              ? 'persistence_unavailable'
+              : 'rollback_failed';
+            try {
+              await recordAuditEvent({
+                eventType: 'override.rollback.failure',
+                action: 'override.rollback',
+                result: 'FAILURE',
+                req,
+                actorType: 'system',
+                resourceId: createdOverride.id,
+                reasonCode: rollbackReason,
+                metadata: { entityId: entity_id, reason: rollbackReason },
+              });
+            } catch (auditError) {
+              logBackgroundError('Override rollback failure audit could not be recorded', auditError);
+            }
+          }
+        }
+      }
+      throw error;
+    }
+
+    if (createdOverride) {
       broadcast({ type: 'automation_overrides', overrides: getOverrides() });
       logAutomationEvent(
         'manual-override',
         'Manual override',
         'manual_execution',
         'success',
-        `Manual control of ${stateData.attributes?.friendly_name || entity_id}. ${affectedAutomations.length} automation(s) paused for ${OVERRIDE_MINUTES} minutes.`,
+        `Manual control of ${stateData.attributes?.friendly_name || entity_id}. ${affectedAutomationCount} automation(s) paused for ${OVERRIDE_MINUTES} minutes.`,
       );
       await recordAuditEvent({
-        eventType: existingOverride ? 'override.updated' : 'override.created',
-        action: existingOverride ? 'override.update' : 'override.create',
+        eventType: previousOverride ? 'override.updated' : 'override.created',
+        action: previousOverride ? 'override.update' : 'override.create',
         result: 'SUCCESS',
         req,
         actorType: 'admin',
-        resourceId: override.id,
+        resourceId: createdOverride.id,
         metadata: {
           entityId: entity_id,
-          automationCount: override.automationIds.length,
+          automationCount: createdOverride.automationIds.length,
           source: 'manual_toggle',
           minutes: OVERRIDE_MINUTES,
         },
@@ -3474,7 +3795,12 @@ app.post('/api/ha/lights/:entity_id/toggle', requireHaConfig, sensitiveRateLimit
       result: 'FAILURE',
       req,
       resourceId: rawEntityId,
-      metadata: { reason: 'home_assistant_request_failed' },
+      metadata: {
+        reason: isDatabasePersistenceError(error)
+          ? 'persistence_unavailable'
+          : 'home_assistant_request_failed',
+        ...(overrideRollbackFailed ? { rollbackFailed: true } : {}),
+      },
     });
     sendServerError(res, 'Error toggling light', error);
   }
@@ -3656,8 +3982,8 @@ app.post('/api/timers', sensitiveRateLimiter, async (req: Request, res: Response
     );
     // Always clear any armed timeout for this timer ID. A disabled or changed
     // timer must not keep an old auto-off pending.
-    clearLightTimerTimeout(timer.id);
     upsertTimer(timer);
+    clearLightTimerTimeout(timer.id);
     if (timer.isEnabled && hadActiveTimeout) {
       armLightTimer(timer);
     }
@@ -3686,11 +4012,11 @@ app.delete('/api/timers/:id', sensitiveRateLimiter, async (req: Request, res: Re
   if (!parsed.ok) {
     return res.status(400).json({ error: 'Invalid id' });
   }
-  clearLightTimerTimeout(parsed.data.id);
   const removed = removeTimer(parsed.data.id);
   if (!removed) {
     return res.status(404).json({ error: 'Timer not found' });
   }
+  clearLightTimerTimeout(parsed.data.id);
   await recordAuditEvent({
     eventType: 'timer.cancelled',
     action: 'timer.cancel',
@@ -4147,25 +4473,25 @@ app.post('/api/automations/:id/enable', sensitiveRateLimiter, async (req: Reques
   const rule = findAutomation(paramsParsed.data.id);
   if (!rule) return res.status(404).json({ success: false, error: 'Automation not found' });
 
-  rule.enabled = bodyParsed.data.enabled;
-  upsertAutomation(rule);
+  const updatedRule: Automation = { ...rule, enabled: bodyParsed.data.enabled };
+  upsertAutomation(updatedRule);
   logAutomationEvent(
-    rule.id,
-    rule.name,
-    rule.enabled ? 'automation_enabled' : 'automation_disabled',
+    updatedRule.id,
+    updatedRule.name,
+    updatedRule.enabled ? 'automation_enabled' : 'automation_disabled',
     'success',
-    rule.enabled ? 'Automation enabled' : 'Automation disabled',
+    updatedRule.enabled ? 'Automation enabled' : 'Automation disabled',
   );
-  broadcast({ type: 'automation_updated', automation: automationPayload(rule) });
+  broadcast({ type: 'automation_updated', automation: automationPayload(updatedRule) });
   await recordAuditEvent({
-    eventType: rule.enabled ? 'automation.enabled' : 'automation.disabled',
-    action: rule.enabled ? 'automation.enable' : 'automation.disable',
+    eventType: updatedRule.enabled ? 'automation.enabled' : 'automation.disabled',
+    action: updatedRule.enabled ? 'automation.enable' : 'automation.disable',
     result: 'SUCCESS',
     req,
-    resourceId: rule.id,
-    metadata: { name: rule.name, enabled: rule.enabled },
+    resourceId: updatedRule.id,
+    metadata: { name: updatedRule.name, enabled: updatedRule.enabled },
   });
-  res.json({ success: true, automation: automationPayload(rule) });
+  res.json({ success: true, automation: automationPayload(updatedRule) });
 });
 
 // Run an automation manually
@@ -4183,7 +4509,7 @@ app.post('/api/automations/:id/run', sensitiveRateLimiter, async (req: Request, 
     req,
     actorType: 'admin',
   });
-  res.json({ success: true, result, automation: automationPayload(rule) });
+  res.json({ success: true, result, automation: automationPayload(findAutomation(rule.id) ?? rule) });
 });
 
 // Delete an automation (custom automations only)
@@ -4276,18 +4602,18 @@ app.post('/api/schedules/:id/enable', sensitiveRateLimiter, async (req: Request,
   const schedule = findSchedule(paramsParsed.data.id);
   if (!schedule) return res.status(404).json({ success: false, error: 'Schedule not found' });
 
-  schedule.enabled = bodyParsed.data.enabled;
-  upsertSchedule(schedule);
+  const updatedSchedule: Schedule = { ...schedule, enabled: bodyParsed.data.enabled };
+  upsertSchedule(updatedSchedule);
   broadcast({ type: 'schedules_updated', schedules: getSchedules().map(schedulePayload) });
   await recordAuditEvent({
-    eventType: schedule.enabled ? 'schedule.enabled' : 'schedule.disabled',
-    action: schedule.enabled ? 'schedule.enable' : 'schedule.disable',
+    eventType: updatedSchedule.enabled ? 'schedule.enabled' : 'schedule.disabled',
+    action: updatedSchedule.enabled ? 'schedule.enable' : 'schedule.disable',
     result: 'SUCCESS',
     req,
-    resourceId: schedule.id,
-    metadata: { entityId: schedule.lightId, enabled: schedule.enabled },
+    resourceId: updatedSchedule.id,
+    metadata: { entityId: updatedSchedule.lightId, enabled: updatedSchedule.enabled },
   });
-  res.json({ success: true, schedule: schedulePayload(schedule) });
+  res.json({ success: true, schedule: schedulePayload(updatedSchedule) });
 });
 
 app.delete('/api/schedules/:id', sensitiveRateLimiter, async (req: Request, res: Response) => {
@@ -4316,7 +4642,7 @@ app.get('/api/ha/test-connection', requireHaConfig, async (req: Request, res: Re
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
-    const response = await fetchHA(`${HA_BASE_URL}/api/auth`, {
+    const response = await fetchHA(haRestUrl('/api/auth'), {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${HA_ACCESS_TOKEN}`,
@@ -5275,8 +5601,11 @@ function startEnergySampler(): void {
         }))
         .filter((sample: any) => Number.isFinite(sample.value));
       addEnergySamples(samples);
-    } catch {
-      // Home Assistant offline: skip this sample.
+    } catch (error) {
+      if (isDatabasePersistenceError(error)) {
+        logBackgroundError('Energy sample was not persisted', error);
+      }
+      // Home Assistant offline or storage unavailable: skip this sample.
     }
   };
 
@@ -5286,6 +5615,9 @@ function startEnergySampler(): void {
 
 // Error handling middleware
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (isDatabasePersistenceError(err)) {
+    return res.status(503).json({ success: false, error: 'Persistent storage is unavailable' });
+  }
   // Redis unavailable: authorization, tickets and rate limits fail closed.
   if (isSecurityStoreError(err)) {
     return res.status(503).json({ success: false, error: 'Security service unavailable' });
@@ -5325,6 +5657,9 @@ const server = app.listen(PORT, HOST, () => {
     setHaWsStatus('disconnected', 'Home Assistant access token is not configured');
     console.warn('HA_ACCESS_TOKEN is not set. Add it to backend/.env to use Home Assistant.');
   }
+  setTimeout(() => {
+    void recoverPendingTimerTriggers();
+  }, 1000).unref();
 });
 server.on('error', (error: NodeJS.ErrnoException) => {
   console.error(`NEXA backend listener error on ${HOST}:${PORT}: ${error.code || error.name}: ${error.message}`);
@@ -5524,7 +5859,7 @@ wss.on('connection', (ws, req) => {
         ws.send(JSON.stringify({ type: 'automation_overrides', overrides }));
       }
     })
-    .catch(() => {});
+    .catch((error) => logBackgroundError('Override pruning failed', error));
 
   ws.on('close', () => {
     console.log('Frontend client disconnected');

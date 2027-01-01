@@ -42,6 +42,9 @@ Set these locally or in a non-production Render service:
   `DATABASE_SSL_CA_PATH`; set only one of these two variables
 - `DB_RETENTION_ENABLED` = `false` during verification
 - `DB_OUTBOX_MAX_OPERATIONS` = `1000` (default) or a lower test value
+- `DATABASE_POOL_MAX` = `5` (default), bounded to 2-20; optional
+  `DATABASE_IDLE_TIMEOUT_MS` (default 30000, bounded 1000-600000) and
+  `DATABASE_CONNECT_TIMEOUT_MS` (default 10000, bounded 1000-60000)
 
 The public Supabase Root 2021 CA is bundled in the backend image at
 `/app/certs/prod-ca-2021.crt` (root-owned and read-only, with read access for the
@@ -62,11 +65,15 @@ never be shipped to the frontend or exposed by an API. Never set
 `NODE_TLS_REJECT_UNAUTHORIZED=0` or disable hostname verification; the
 certificate must match the hostname in `DATABASE_URL`.
 
-TLS misconfiguration is fail-closed: the backend keeps the JSON fallback and
-logs `code=DATABASE_TLS_CONFIG_ERROR` without printing credentials. If both CA
-variables are unset, Node falls back to its built-in CA trust store (not the host
-OS store by default); a private Supabase CA then fails closed during the TLS
-handshake rather than disabling verification.
+TLS misconfiguration is fail-closed: the backend logs
+`code=DATABASE_TLS_CONFIG_ERROR` without printing credentials. Outside
+production it keeps the JSON fallback and durable outbox. In production with
+`DATABASE_URL` configured, strict mode is active: writes return 503 without
+changing state, `/ready` returns 503 with `storage.strictMode: true` and
+`storage.writesAvailable: false`, and `/health` remains 200 for diagnosis and
+recovery. If both CA variables are unset, Node falls back to its built-in CA
+trust store (not the host OS store by default); a private Supabase CA then fails
+closed during the TLS handshake rather than disabling verification.
 
 Before running migrations, verify the TLS code with the local loopback test
 (no real database is contacted):
@@ -130,11 +137,39 @@ Do not rely on text inspection or pg-mem for this step.
    (`ON CONFLICT (entity_id, timestamp) DO NOTHING`).
 6. Confirm `nexa_energy_samples.id` increments correctly (BIGSERIAL).
 
-## 7. Verify durable outbox and restart recovery on the real database
+## 7. Verify production fail-closed behavior and non-production outbox recovery
 
-1. Set an invalid `DATABASE_URL` (or block network access) and start the backend.
+### 7a. Production strict mode (same disposable database)
+
+1. Start the backend with `NODE_ENV=production`, an explicit `CORS_ORIGINS`, a
+   valid TLS Redis URL, and a deliberately unreachable configured
+   `DATABASE_URL` (or block network access). Do not point this test at
+   production data or run it on a deployed Render service.
+2. Confirm **`/health` returns 200** so the process stays alive for recovery.
+3. Confirm `GET /ready` returns **503** with `status: "degraded"` and
+   `storage.configured: true`, `storage.connected: false`,
+   `storage.strictMode: true`, `storage.writesAvailable: false`.
+4. Call a write endpoint such as enabling or deleting a test automation, saving
+   a timer, or clearing history. Confirm it returns 503
+   `"Persistent storage is unavailable"`.
+5. Confirm the rejected write did not change the API read state, did not create
+   `DATA_DIR/db-outbox.json`, and did not log SQL, `DATABASE_URL`, passwords, or
+   credentials.
+6. Restore the valid `DATABASE_URL` and restart. Confirm `/ready` returns 200
+   with `storage.connected: true`, `storage.strictMode: true`,
+   `storage.writesAvailable: true`, and writes succeed.
+
+### 7b. Non-production durable outbox (local verification only)
+
+Run this part with `NODE_ENV=test` (or local development), never with
+`NODE_ENV=production`:
+
+1. Set an invalid `DATABASE_URL` (or block network access) and start the backend
+   outside production. If using local plaintext loopback Redis, the non-
+   production default permits it.
 2. Confirm `/health` returns 200 and `/ready` returns 200 with
-   `status: "degraded"` and `storage.activeBackend: "json-fallback"`.
+   `status: "degraded"`, `storage.strictMode: false`,
+   `storage.writesAvailable: true`, and `storage.activeBackend: "json-fallback"`.
 3. Create/update/delete automations, timers, schedules and overrides.
 4. Confirm `DATA_DIR/db-outbox.json` exists and contains queued operations.
 5. Stop the backend process abruptly and restart it with the valid
@@ -144,6 +179,10 @@ Do not rely on text inspection or pg-mem for this step.
 7. Repeat after setting `DB_OUTBOX_MAX_OPERATIONS=3` and making more than three
    distinct changes while offline. Confirm the log reports compaction into one
    snapshot resync operation and no pending record is lost.
+
+The outbox and JSON fallback are local recovery features. On Render Free the
+filesystem is ephemeral, so `db-outbox.json` is not durable across spin-down,
+restart, or redeploy; do not use this procedure as a backup strategy there.
 
 ## 8. Verify retention safely
 
@@ -160,7 +199,8 @@ Do not rely on text inspection or pg-mem for this step.
 
 1. Call `GET /health`, `GET /ready`, and authenticated
    `GET /api/database/status`.
-2. Confirm responses contain connection status and outbox counts only.
+2. Confirm responses contain connection status, `strictMode`/`writesAvailable`,
+   and outbox counts only.
 3. Confirm no response or log contains `DATABASE_URL`, a password, SQL text, or
    internal query details.
 4. Confirm startup logs name the active storage backend.

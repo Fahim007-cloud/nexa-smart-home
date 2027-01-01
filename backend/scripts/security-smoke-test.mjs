@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv, createProductionTestEnv } from './test-isolation.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -55,29 +56,31 @@ async function waitForHealth(port, timeoutMs = 15000, child = null) {
 async function startBackend(port, extraEnv) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexa-sec-'));
   const hash = await bcrypt.hash(TEST_PASSWORD, 4);
+  const baseEnv = {
+    ...createIsolatedEnv(),
+    NODE_ENV: 'test',
+    PORT: String(port),
+    DATA_DIR: dataDir,
+    CORS_ORIGINS: `${ALLOWED_ORIGIN},${ALLOWED_DEV_ORIGIN}`,
+    AUTH_ADMIN_EMAIL: TEST_EMAIL,
+    AUTH_ADMIN_PASSWORD_HASH: hash,
+    JWT_SECRET: TEST_SECRET,
+    JWT_EXPIRES_IN: '10m',
+    HA_ACCESS_TOKEN: '',
+    AI_API_KEY: '',
+    AI_MODEL: '',
+    SOCKS_PROXY_URL: '',
+    STORAGE_BACKEND: 'json',
+    // Always point the backend at the disposable test Redis, never at a
+    // production REDIS_URL that might be present in the environment.
+    REDIS_URL: testRedis ? testRedis.url : '',
+  };
+  const env = extraEnv?.NODE_ENV === 'production'
+    ? createProductionTestEnv(extraEnv, baseEnv)
+    : { ...baseEnv, ...(extraEnv || {}) };
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: backendDir,
-    env: {
-      ...process.env,
-      NODE_ENV: 'test',
-      PORT: String(port),
-      DATA_DIR: dataDir,
-      CORS_ORIGINS: `${ALLOWED_ORIGIN},${ALLOWED_DEV_ORIGIN}`,
-      AUTH_ADMIN_EMAIL: TEST_EMAIL,
-      AUTH_ADMIN_PASSWORD_HASH: hash,
-      JWT_SECRET: TEST_SECRET,
-      JWT_EXPIRES_IN: '10m',
-      HA_ACCESS_TOKEN: '',
-      AI_API_KEY: '',
-      AI_MODEL: '',
-      SOCKS_PROXY_URL: '',
-      DATABASE_URL: '',
-      STORAGE_BACKEND: 'json',
-      // Always point the backend at the disposable test Redis, never at a
-      // production REDIS_URL that might be present in the environment.
-      REDIS_URL: testRedis ? testRedis.url : '',
-      ...extraEnv,
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';

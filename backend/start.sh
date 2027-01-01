@@ -11,6 +11,8 @@ TS_RUN_DIR="${TS_RUN_DIR:-/var/run/tailscale}"
 TS_SOCKET="$TS_RUN_DIR/tailscaled.sock"
 TS_STATE="$TS_STATE_DIR/tailscaled.state"
 TS_SOCKS5="127.0.0.1:1055"
+NEXA_TAILSCALE_READY_FILE="${NEXA_TAILSCALE_READY_FILE:-$TS_RUN_DIR/nexa-tailscale-ready}"
+export NEXA_TAILSCALE_READY_FILE
 TS_DEFAULT_HOSTNAME="nexa-smart-home-render"
 TS_SOCKET_TIMEOUT_SECONDS="${TS_SOCKET_TIMEOUT_SECONDS:-20}"
 TS_UP_TIMEOUT_SECONDS="${TS_UP_TIMEOUT_SECONDS:-30}"
@@ -24,6 +26,18 @@ TS_SETUP_PID=""
 
 log() {
   printf '[start.sh] %s\n' "$*"
+}
+
+rm_ready_marker() {
+  rm -f "$NEXA_TAILSCALE_READY_FILE" "$NEXA_TAILSCALE_READY_FILE.tmp" 2>/dev/null || true
+}
+
+mark_ready() {
+  if printf 'connected\n' > "$NEXA_TAILSCALE_READY_FILE.tmp" 2>/dev/null && mv -f "$NEXA_TAILSCALE_READY_FILE.tmp" "$NEXA_TAILSCALE_READY_FILE" 2>/dev/null; then
+    return 0
+  fi
+  rm_ready_marker
+  return 1
 }
 
 positive_int() {
@@ -64,6 +78,7 @@ cleanup() {
   status=$?
   trap - EXIT INT TERM
   log "Shutting down..."
+  rm_ready_marker
   stop_pid "$APP_PID"
   stop_pid "$TS_SETUP_PID"
   exit "$status"
@@ -75,6 +90,8 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 
 # Start the backend first. Tailscale setup must never delay or stop Node.
+# The marker is absent until the worker completes a successful tailscale up.
+rm_ready_marker
 cd "$APP_DIR"
 log "Starting NEXA backend (node dist/server.js) on port ${PORT:-3001}"
 node dist/server.js &
@@ -88,6 +105,7 @@ tailscale_setup() {
 
   cleanup_tailscale() {
     trap - EXIT INT TERM
+    rm_ready_marker
     if [ -n "${ts_up_pid:-}" ]; then
       stop_pid "$ts_up_pid"
     fi
@@ -98,6 +116,7 @@ tailscale_setup() {
   }
 
   trap cleanup_tailscale EXIT INT TERM
+  rm_ready_marker
 
   if [ -z "${TS_AUTHKEY:-}" ]; then
     log "WARNING: TS_AUTHKEY is not set. Tailscale setup is disabled. The backend will keep running."
@@ -120,6 +139,7 @@ tailscale_setup() {
   fi
 
   while :; do
+    rm_ready_marker
     if [ -z "$ts_daemon_pid" ] || ! kill -0 "$ts_daemon_pid" 2>/dev/null; then
       if [ -n "$ts_daemon_pid" ]; then
         wait "$ts_daemon_pid" 2>/dev/null
@@ -165,6 +185,7 @@ tailscale_setup() {
       continue
     fi
 
+    rm_ready_marker
     log "Connecting to tailnet as $HOSTNAME_VALUE"
     timeout -k 5 "$TS_UP_TIMEOUT_SECONDS" \
       tailscale --socket="$TS_SOCKET" up --auth-key="$TS_AUTHKEY" --hostname="$HOSTNAME_VALUE" &
@@ -174,16 +195,23 @@ tailscale_setup() {
     ts_up_pid=""
 
     if [ "$up_status" -eq 0 ]; then
-      log "Tailscale is connected."
+      if mark_ready; then
+        log "Tailscale is connected."
+      else
+        log "WARNING: Tailscale connected but its readiness marker could not be written; /ready will stay unavailable."
+      fi
       # Keep the worker alive to supervise the single tailscaled process and
       # stop it during shutdown. If it exits, restart setup without touching Node.
       wait "$ts_daemon_pid"
       daemon_status=$?
       ts_daemon_pid=""
+      rm_ready_marker
       log "WARNING: tailscaled exited (status $daemon_status). Retrying Tailscale setup..."
     elif [ "$up_status" -eq 124 ] || [ "$up_status" -eq 137 ]; then
+      rm_ready_marker
       log "WARNING: tailscale up timed out after ${TS_UP_TIMEOUT_SECONDS}s."
     else
+      rm_ready_marker
       log "WARNING: tailscale up failed (status $up_status). Check TS_AUTHKEY and the tailnet."
     fi
 

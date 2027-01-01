@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { newDb } from 'pg-mem';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv, enableTestIsolation } from './test-isolation.mjs';
 import {
   PostgresStore,
   DataValidationError,
@@ -29,6 +30,8 @@ const backendDir = path.resolve(here, '..');
 const migrationsDir = path.join(backendDir, 'migrations');
 const require = createRequire(path.join(backendDir, 'package.json'));
 const jwt = require('jsonwebtoken');
+
+enableTestIsolation();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let passes = 0;
@@ -603,7 +606,7 @@ async function testBackendApi() {
     const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
       cwd: backendDir,
       env: {
-        ...process.env,
+        ...createIsolatedEnv(),
         NODE_ENV: 'test',
         PORT: String(port),
         DATA_DIR: dataDir,

@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv, createProductionTestEnv } from './test-isolation.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -171,52 +172,55 @@ let adminHash = '';
 
 async function startBackend(port, extraEnv = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexa-s5-'));
+  const baseEnv = {
+    ...createIsolatedEnv(),
+    PORT: String(port),
+    DATA_DIR: dataDir,
+    CORS_ORIGINS: ALLOWED_ORIGIN,
+    AUTH_ADMIN_EMAIL: TEST_EMAIL,
+    AUTH_ADMIN_PASSWORD_HASH: adminHash,
+    JWT_SECRET: TEST_SECRET,
+    JWT_EXPIRES_IN: '5m',
+    JWT_ISSUER: ISS,
+    JWT_AUDIENCE: AUD,
+    JWT_REQUIRE_ISSUER_AUDIENCE: 'true',
+    AUTH_LOGIN_MAX_ATTEMPTS: '10',
+    AUTH_LOGIN_WINDOW_MINUTES: '15',
+    AUTH_REFRESH_TOKEN_TTL_DAYS: '7',
+    AUTH_REFRESH_COOKIE_SECURE: 'false',
+    AUTH_REFRESH_COOKIE_SAMESITE: 'lax',
+    RATE_LIMIT_GLOBAL_MAX: '100000',
+    RATE_LIMIT_LOGIN_MAX: '1000',
+    RATE_LIMIT_WS_TICKET_MAX: '1000',
+    RATE_LIMIT_SENSITIVE_MAX: '1000',
+    RATE_LIMIT_REFRESH_MAX: '1000',
+    RATE_LIMIT_MFA_MAX: '1000',
+    RATE_LIMIT_MFA_MANAGE_MAX: '1000',
+    AUDIT_API_RATE_LIMIT_MAX: '5000',
+    AUDIT_ALERT_REFRESH_REUSE_THRESHOLD: '1',
+    AUDIT_ALERT_REFRESH_REUSE_WINDOW_MINUTES: '5',
+    AUDIT_ALERT_COOLDOWN_MINUTES: '5',
+    MFA_ENCRYPTION_KEY: MFA_KEY,
+    MFA_ISSUER,
+    MFA_CHALLENGE_TTL_MINUTES: '5',
+    MFA_ENROLLMENT_TTL_MINUTES: '10',
+    MFA_MAX_ATTEMPTS: '3',
+    HA_BASE_URL: haUrl,
+    WS_BASE_URL: haWsUrl,
+    HA_ACCESS_TOKEN: HA_TOKEN,
+    AI_PROVIDER: '',
+    AI_API_KEY: '',
+    AI_MODEL: '',
+    SOCKS_PROXY_URL: '',
+    ALLOWED_LIGHT_ENTITIES: 'light.kitchen,light.living_room,light.desk',
+    REDIS_URL: testRedis.url,
+  };
+  const env = extraEnv?.NODE_ENV === 'production'
+    ? createProductionTestEnv(extraEnv, baseEnv)
+    : { ...baseEnv, ...(extraEnv || {}) };
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: backendDir,
-    env: {
-      ...process.env,
-      PORT: String(port),
-      DATA_DIR: dataDir,
-      CORS_ORIGINS: ALLOWED_ORIGIN,
-      AUTH_ADMIN_EMAIL: TEST_EMAIL,
-      AUTH_ADMIN_PASSWORD_HASH: adminHash,
-      JWT_SECRET: TEST_SECRET,
-      JWT_EXPIRES_IN: '5m',
-      JWT_ISSUER: ISS,
-      JWT_AUDIENCE: AUD,
-      JWT_REQUIRE_ISSUER_AUDIENCE: 'true',
-      AUTH_LOGIN_MAX_ATTEMPTS: '10',
-      AUTH_LOGIN_WINDOW_MINUTES: '15',
-      AUTH_REFRESH_TOKEN_TTL_DAYS: '7',
-      AUTH_REFRESH_COOKIE_SECURE: 'false',
-      AUTH_REFRESH_COOKIE_SAMESITE: 'lax',
-      RATE_LIMIT_GLOBAL_MAX: '100000',
-      RATE_LIMIT_LOGIN_MAX: '1000',
-      RATE_LIMIT_WS_TICKET_MAX: '1000',
-      RATE_LIMIT_SENSITIVE_MAX: '1000',
-      RATE_LIMIT_REFRESH_MAX: '1000',
-      RATE_LIMIT_MFA_MAX: '1000',
-      RATE_LIMIT_MFA_MANAGE_MAX: '1000',
-      AUDIT_API_RATE_LIMIT_MAX: '5000',
-      AUDIT_ALERT_REFRESH_REUSE_THRESHOLD: '1',
-      AUDIT_ALERT_REFRESH_REUSE_WINDOW_MINUTES: '5',
-      AUDIT_ALERT_COOLDOWN_MINUTES: '5',
-      MFA_ENCRYPTION_KEY: MFA_KEY,
-      MFA_ISSUER,
-      MFA_CHALLENGE_TTL_MINUTES: '5',
-      MFA_ENROLLMENT_TTL_MINUTES: '10',
-      MFA_MAX_ATTEMPTS: '3',
-      HA_BASE_URL: haUrl,
-      WS_BASE_URL: haWsUrl,
-      HA_ACCESS_TOKEN: HA_TOKEN,
-      AI_PROVIDER: '',
-      AI_API_KEY: '',
-      AI_MODEL: '',
-      SOCKS_PROXY_URL: '',
-      ALLOWED_LIGHT_ENTITIES: 'light.kitchen,light.living_room,light.desk',
-      REDIS_URL: testRedis.url,
-      ...extraEnv,
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -227,6 +231,7 @@ async function startBackend(port, extraEnv = {}) {
   const start = Date.now();
   let ok = false;
   while (Date.now() - start < 20000) {
+    if (backend.child.exitCode !== null) break;
     try {
       const r = await fetch(`http://127.0.0.1:${port}/health`);
       if (r.ok) { ok = true; break; }
@@ -725,15 +730,21 @@ async function main() {
     r = await meCall('');
     check('empty bearer token -> 401 missing', r.status === 401 && r.headers.get('x-auth-reason') === 'missing');
 
-    console.log('\n===== H. Production cookie settings, default issuer/audience, legacy tokens, missing MFA key =====');
+    console.log('\n===== H. Production cookie settings, default issuer/audience, legacy tokens, MFA key policy =====');
     const settingsBackend = await startBackend(3323, {
       NODE_ENV: 'production',
-      AUTH_REFRESH_COOKIE_SAMESITE: 'none',
-      AUTH_REFRESH_COOKIE_SECURE: '',
+      CORS_ORIGINS: ALLOWED_ORIGIN,
+      AUTH_ADMIN_EMAIL: TEST_EMAIL,
+      AUTH_ADMIN_PASSWORD_HASH: adminHash,
+      JWT_SECRET: TEST_SECRET,
+      JWT_EXPIRES_IN: '',
       JWT_REQUIRE_ISSUER_AUDIENCE: '',
       JWT_ISSUER: '',
       JWT_AUDIENCE: '',
-      MFA_ENCRYPTION_KEY: '',
+      AUTH_REFRESH_COOKIE_SAMESITE: 'none',
+      AUTH_REFRESH_COOKIE_SECURE: '',
+      REDIS_URL: testRedis.url,
+      REDIS_ALLOW_INSECURE_LOCAL: 'true',
     });
     check('SETTINGS backend starts', settingsBackend.ok, settingsBackend.logs().slice(-800));
     const hLogin = await login(3323, { ip: '198.51.100.70' });
@@ -749,13 +760,38 @@ async function main() {
     );
     r = await request(3323, '/api/auth/me', { token: legacyNoIssuerAud, origin: ALLOWED_ORIGIN, ip: '198.51.100.70' });
     check('legacy token without iss/aud/fid/me accepted when strict mode unset', r.status === 200 && r.body?.user?.email === TEST_EMAIL, `status=${r.status} reason=${r.headers.get('x-auth-reason')}`);
+    await stopBackend(settingsBackend);
 
-    r = await request(3323, '/api/auth/mfa/status', { token: hLogin.token, origin: ALLOWED_ORIGIN, ip: '198.51.100.70' });
+    const noMfaProd = await startBackend(3326, {
+      NODE_ENV: 'production',
+      CORS_ORIGINS: ALLOWED_ORIGIN,
+      AUTH_ADMIN_EMAIL: TEST_EMAIL,
+      AUTH_ADMIN_PASSWORD_HASH: adminHash,
+      JWT_SECRET: TEST_SECRET,
+      REDIS_URL: testRedis.url,
+      MFA_ENCRYPTION_KEY: '',
+    });
+    const noMfaProdLogs = noMfaProd.logs();
+    check(
+      'production backend refuses to start without MFA_ENCRYPTION_KEY',
+      !noMfaProd.ok && noMfaProd.child.exitCode !== null && noMfaProd.child.exitCode !== 0 && /MFA_ENCRYPTION_KEY/.test(noMfaProdLogs) && !noMfaProdLogs.includes(TEST_SECRET) && !noMfaProdLogs.includes(adminHash),
+      noMfaProdLogs.slice(-500),
+    );
+    await stopBackend(noMfaProd);
+
+    const noMfaDev = await startBackend(3326, {
+      NODE_ENV: 'test',
+      MFA_ENCRYPTION_KEY: '',
+      REDIS_URL: testRedis.url,
+    });
+    check('non-production backend still starts without MFA_ENCRYPTION_KEY for route-level checks', noMfaDev.ok, noMfaDev.logs().slice(-800));
+    const hmLogin = await login(3326, { ip: '198.51.100.71' });
+    r = await request(3326, '/api/auth/mfa/status', { token: hmLogin.token, origin: ALLOWED_ORIGIN, ip: '198.51.100.71' });
     check('MFA status reports mfaConfigured=false without encryption key', r.status === 200 && r.body?.enabled === false && r.body?.mfaConfigured === false, JSON.stringify(r.body));
-    r = await request(3323, '/api/auth/mfa/enroll/start', { method: 'POST', token: hLogin.token, origin: ALLOWED_ORIGIN, ip: '198.51.100.70' });
+    r = await request(3326, '/api/auth/mfa/enroll/start', { method: 'POST', token: hmLogin.token, origin: ALLOWED_ORIGIN, ip: '198.51.100.71' });
     check('enroll/start without MFA encryption key -> 503 MFA service unavailable', r.status === 503 && r.body?.error === 'MFA service unavailable', `status=${r.status} body=${JSON.stringify(r.body)}`);
     check('no pending enrollment record created without key', (await redis.exists(PENDING_KEY)) === 0);
-    await stopBackend(settingsBackend);
+    await stopBackend(noMfaDev);
 
     console.log('\n===== I. Access-token lifetime cap and short expiry with refresh recovery =====');
     const capBackend = await startBackend(3322, { JWT_EXPIRES_IN: '1h' });

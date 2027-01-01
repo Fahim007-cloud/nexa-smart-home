@@ -5,7 +5,8 @@
 //   2. SOCKS_PROXY_URL empty    -> HA traffic goes directly (no proxy)
 //   3. SOCKS_PROXY_URL dead     -> HA calls fail with an error, server stays up
 // AI requests must never go through the proxy.
-// No real secrets are printed; the JWT secret is read from backend/.env.
+// Uses test-only credentials and an isolated child environment; backend/.env is
+// never read and no real secrets are printed.
 import net from 'node:net';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -15,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { ensureTestRedis } from './test-redis.mjs';
+import { createIsolatedEnv } from './test-isolation.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..');
@@ -22,21 +24,11 @@ const require = createRequire(path.join(backendDir, 'package.json'));
 const jwt = require('jsonwebtoken');
 const { WebSocketServer } = require('ws');
 
-function loadEnvFile(file) {
-  const out = {};
-  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const m = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
-    if (m) out[m[1]] = m[2];
-  }
-  return out;
-}
-
-const envFile = loadEnvFile(path.join(backendDir, '.env'));
-const jwtSecret = envFile.JWT_SECRET || '';
-if (!jwtSecret) throw new Error('JWT_SECRET missing in backend/.env');
+const TEST_SECRET = 'socks-smoke-test-only-jwt-secret-0123456789abcdef0123456789';
+const TEST_EMAIL = 'admin@socks-smoke.test';
 const token = jwt.sign(
-  { sub: envFile.AUTH_ADMIN_EMAIL || 'admin@nexa.local', email: envFile.AUTH_ADMIN_EMAIL || 'admin@nexa.local', jti: 'smoke-test-1' },
-  jwtSecret,
+  { sub: TEST_EMAIL, email: TEST_EMAIL, jti: 'smoke-test-1' },
+  TEST_SECRET,
   { algorithm: 'HS256', expiresIn: '10m' },
 );
 
@@ -191,9 +183,13 @@ async function startBackend(port, extraEnv) {
   const child = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     cwd: backendDir,
     env: {
-      ...process.env,
+      ...createIsolatedEnv(),
+      NODE_ENV: 'test',
       PORT: String(port),
       DATA_DIR: dataDir,
+      JWT_SECRET: TEST_SECRET,
+      AUTH_ADMIN_EMAIL: TEST_EMAIL,
+      STORAGE_BACKEND: 'json',
       // Always use the disposable test Redis, never a production REDIS_URL.
       REDIS_URL: testRedis ? testRedis.url : '',
       ALLOWED_LIGHT_ENTITIES: 'light.test',
